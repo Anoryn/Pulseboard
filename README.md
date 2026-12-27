@@ -7,16 +7,23 @@
 ```
 D:\Pulseboard\
 ├── cache\                      # 全部持久化数据（随程序拷走即迁移）
-│   ├── config.json             # 根目录、忽略列表、阈值、备注（M2/M3）
+│   ├── config.json             # 根目录、忽略列表、刷新间隔、备注
+│   ├── rules.json              # 可读的状态判定阈值（含中文 _说明）
+│   ├── pulseboard.sqlite       # 项目快照、状态评分与备注
 │   ├── scan_cache.json         # 增量扫描指纹与上次采集快照
-│   └── (db.sqlite / logs / WebView 用户数据，M2/M3)
-├── src\                        # React/TypeScript 前端（M2 起）
+│   ├── webview\                # WebView2 用户数据（EBWebView）
+│   └── webcache\ / logs\       # 应用缓存与日志
+├── src\                        # React/TypeScript 前端
+│   ├── lib\                    # Tauri 命令封装、格式化、状态映射、图标
+│   ├── components\             # 侧栏、仪表盘、卡片/列表、详情抽屉、设置、进度
+│   └── styles.css              # 设计令牌与响应式样式
 ├── src-tauri\
 │   ├── Cargo.toml              # default = 核心 + CLI；gui feature = Tauri 应用
-│   ├── tauri.conf.json
+│   ├── tauri.conf.json         # appDirectoriesOverride 便携目录
+│   ├── icons\                  # 应用图标
 │   ├── build.rs
 │   └── src\
-│       ├── lib.rs / main.rs
+│       ├── lib.rs / main.rs    # Tauri 命令与窗口初始化
 │       ├── bin\pulseboard-cli.rs
 │       └── core\
 │           ├── model.rs        # 共享数据结构与配置
@@ -24,7 +31,9 @@ D:\Pulseboard\
 │           ├── discovery.rs    # 项目根识别、噪声跳过、嵌套去重、忽略
 │           ├── git.rs          # 只读 git 采集
 │           ├── static_info.rs  # TODO/FIXME/HACK、结构、依赖、mtime
-│           └── scanner.rs      # 并行编排 + 增量指纹缓存
+│           ├── scanner.rs      # rayon 并行编排 + 增量缓存 + 进度事件
+│           ├── rules.rs        # 状态评分、中文理由、rules.json 读写
+│           └── db.rs           # SQLite 迁移、快照与备注持久化
 ├── package.json / vite.config.ts / tsconfig.json / index.html
 └── README.md
 ```
@@ -33,13 +42,14 @@ D:\Pulseboard\
 
 - 开发时：`cache\` 位于源码根目录（如 `D:\Pulseboard\cache`）；打包后：位于 exe 同目录。
 - 不使用 `%APPDATA%`、用户目录或系统临时目录；检测到位于 C 盘时输出明显迁移警告。
+- Tauri 应用目录通过 `appDirectoriesOverride` 指向 `./cache`，窗口创建时显式指定 `cache\webview` 作为 WebView2 用户数据目录；数据库、配置、日志均在同一目录。
 - 数据目录可通过 `PULSEBOARD_CACHE` 环境变量覆盖（仅用于测试/迁移）。
 
-## M1 使用与验证
+## M1 使用与验证（扫描器 CLI）
 
 ```bash
 cd D:\Pulseboard\src-tauri
-cargo test --lib                 # 16 项扫描器单测
+cargo test --lib                 # 扫描器单元测试
 cargo run --bin pulseboard-cli -- roots add "D:\你的项目根目录"
 cargo run --bin pulseboard-cli -- scan --incremental --pretty
 cargo run --bin pulseboard-cli -- ignore add-name "sandbox"
@@ -50,10 +60,38 @@ cargo run --bin pulseboard-cli -- config
 
 基准（24 个含 .git/README/package.json/TODO 的 fixture 仓库，位于 D 盘）：冷扫描 720ms，增量刷新 690ms，均满足 15s / 2s 目标。
 
+## M2 使用与验证（桌面仪表盘）
+
+```bash
+cd D:\Pulseboard
+pnpm install --config.strict-dep-builds=false
+pnpm build                                      # tsc + vite 构建前端
+cd src-tauri
+cargo test --features gui --lib                 # 30 项单测（含规则引擎与 SQLite）
+cargo clippy --features gui --all-targets -- -D warnings
+cargo build --features gui --bin pulseboard     # 生成桌面应用
+cargo tauri dev --features gui                  # 开发模式运行（前端热更新）
+```
+
+启动后：
+1. 在「根目录与忽略」添加 1~N 个项目根目录，保存后自动触发增量扫描，顶部显示扫描进度。
+2. 首页默认「该关注」排前，支持搜索、状态筛选、排序、卡片/列表切换；点击路径可在资源管理器中定位。
+3. 阈值可直接编辑 `cache\rules.json`（含中文 `_说明`），或在「规则设置」页面修改；保存后立即重新评估状态。
+4. 定时刷新按 `config.json` 的 `refresh_interval_sec`（默认 300 秒）执行；右上角可手动「刷新」。
+5. 重启应用后，SQLite 快照、备注（M3 接入详情页）、忽略列表与根目录配置均保留。
+
+## 状态规则（M2）
+
+- 最后活动时间 = `max(文件最大 mtime, 最近 commit 时间)`。
+- 未决项：脏文件 > 0、TODO/FIXME/HACK ≥ `todo_threshold`、启用检查时缺 README 或测试。
+- 「该关注」：存在未决项，或闲置 ≥ `attention_stale_days` 且仍有 TODO / stash。
+- 「已搁置」：无未决项且闲置 ≥ `stale_days`；其余为「活跃中」。
+- 评分用于同状态内排序，并给出最多 3 条中文理由。
+
 ## 已记录的合理默认（歧义项）
 
 1. 项目根特征：`.git`、README 各变体、`package.json`、`pyproject.toml`、`Cargo.toml`、`go.mod`、`pom.xml`、`build.gradle(.kts)`、`CMakeLists.txt`、`Makefile`、`requirements.txt`、`setup.py`、`composer.json`、`Gemfile`、`*.csproj`、`*.sln`、`mix.exs`、`pubspec.yaml`、`deno.json`、`Pipfile`、`flake.nix`、`build.zig`；命中任一即识别。
 2. 嵌套项目仅保留最外层（monorepo 视为一个项目），不递归进入 `node_modules`/`.git`/`vendor`/`dist`/`target` 等噪声及隐藏目录。
-3. 脏文件数 = `git status --porcelain=v2 -uall` 的非分支行数（含未跟踪文件）；所有 git 调用带 `--no-optional-locks` 且 `GIT_OPTIONAL_LOCKS=0`，不写 `.git/index`。
+3. 脏文件数 = `git status --porcelain=v2 -uall` 的非分支行数（含未跟踪文件）；所有 git 调用带 `--no-optional-locks`、`GIT_OPTIONAL_LOCKS=0` 与 `GIT_CEILING_DIRECTORIES`（不向上穿越父仓库），不写 `.git/index`。
 4. TODO/FIXME/HACK 仅扫描常见代码/文本扩展名，单文件上限 512KB，单项目最多 300 条；依赖清单只读解析 5 类常见 manifest，不运行包管理器。
 5. 增量指纹 = 规范化路径 + 特征 + git 状态/HEAD + 文件数/总字节/最大 mtime；指纹未变则复用 TODO 与结构缓存，git 信息仍实时刷新。

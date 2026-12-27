@@ -1,0 +1,159 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+
+export type ProjectStatus = 'attention' | 'active' | 'stalled';
+
+export interface TodoItem {
+  file: string;
+  line: number;
+  kind: string;
+  content: string;
+}
+
+export interface GitInfo {
+  is_repo: boolean;
+  branch: string | null;
+  dirty_files: number;
+  stash_count: number;
+  last_commit_time: number | null;
+  last_commit_message: string | null;
+  ahead: number;
+  behind: number;
+  commits_30d: number;
+  head_hash: string | null;
+}
+
+export interface StructureInfo {
+  languages: string[];
+  tech_stack: string[];
+  has_readme: boolean;
+  has_tests: boolean;
+  dependencies: string[];
+  file_count: number;
+}
+
+export interface ProjectInfo {
+  id: string;
+  name: string;
+  path: string;
+  markers: string[];
+  git: GitInfo;
+  todos: TodoItem[];
+  todo_count: number;
+  structure: StructureInfo;
+  last_modified: number | null;
+  fingerprint: string;
+  cached: boolean;
+  scanned_at: number;
+  error: string | null;
+}
+
+export interface ProjectAssessment {
+  status: ProjectStatus;
+  status_label: string;
+  score: number;
+  reasons: string[];
+}
+
+export interface DashboardProject {
+  project: ProjectInfo;
+  assessment: ProjectAssessment;
+}
+
+export interface RuleConfig {
+  stale_days: number;
+  attention_stale_days: number;
+  todo_threshold: number;
+  check_readme: boolean;
+  check_tests: boolean;
+}
+
+export interface IgnoreConfig {
+  paths: string[];
+  names: string[];
+}
+
+export interface AppConfig {
+  roots: string[];
+  ignore: IgnoreConfig;
+  refresh_interval_sec: number;
+  rules: RuleConfig;
+  notes: Record<string, string>;
+}
+
+export interface DashboardData {
+  projects: DashboardProject[];
+  config: AppConfig;
+  rules: RuleConfig;
+  cache_dir: string;
+  warnings: string[];
+  last_scan_at: number | null;
+  scan_duration_ms: number;
+  incremental: boolean;
+}
+
+export interface ScanProgress {
+  phase: string;
+  current: number;
+  total: number;
+  message: string;
+}
+
+/** 统一封装后端调用错误，便于界面展示可读的中文提示。 */
+export class ApiError extends Error {
+  readonly command: string;
+
+  constructor(command: string, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.command = command;
+  }
+}
+
+function describeError(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) {
+    return error.message;
+  }
+  if (typeof error === 'string' && error.trim()) {
+    return error;
+  }
+  if (typeof error === 'object' && error !== null && 'message' in error) {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === 'string' && message.trim()) {
+      return message;
+    }
+  }
+  return '后端命令执行失败，请稍后重试';
+}
+
+async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    return await invoke<T>(command, args);
+  } catch (error) {
+    throw new ApiError(command, describeError(error));
+  }
+}
+
+export function getDashboard(): Promise<DashboardData> {
+  return call<DashboardData>('get_dashboard');
+}
+
+export function scanProjects(full: boolean): Promise<DashboardData> {
+  return call<DashboardData>('scan_projects_cmd', { full });
+}
+
+export function updateConfig(config: AppConfig): Promise<AppConfig> {
+  return call<AppConfig>('update_config', { config });
+}
+
+export function updateRules(rules: RuleConfig): Promise<RuleConfig> {
+  return call<RuleConfig>('update_rules', { rules });
+}
+
+export function revealInExplorer(path: string): Promise<void> {
+  return call<void>('reveal_in_explorer', { path });
+}
+
+export function onScanProgress(handler: (payload: ScanProgress) => void): Promise<UnlistenFn> {
+  return listen<ScanProgress>('scan-progress', (event) => handler(event.payload));
+}

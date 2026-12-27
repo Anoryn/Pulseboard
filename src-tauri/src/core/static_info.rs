@@ -394,7 +394,7 @@ fn parse_go_mod(text: &str, deps: &mut BTreeSet<String>) {
                 deps.insert(module.trim_matches('"').to_string());
             }
         } else if let Some(rest) = trimmed.strip_prefix("require ") {
-            if let Some(module) = rest.trim().split_whitespace().next() {
+            if let Some(module) = rest.split_whitespace().next() {
                 deps.insert(module.trim_matches('"').to_string());
             }
         }
@@ -670,6 +670,7 @@ pub fn scan_static(project_path: &Path) -> StaticScan {
 mod tests {
     use super::*;
     use crate::core::paths::ensure_cache_dir;
+    use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
     use tempfile::Builder;
 

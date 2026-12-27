@@ -10,8 +10,17 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "appDirectoriesOverride": {
+      "config": "./cache",
+      "data": "./cache",
+      "localData": "./cache/webview",
+      "cache": "./cache/webcache",
+      "log": "./cache/logs"
+    },
     "windows": [
       {
+        "label": "main",
+        "create": false,
         "title": "Pulseboard",
         "width": 1280,
         "height": 820,

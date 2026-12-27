@@ -33,6 +33,9 @@ fn run_git(path: &Path, args: &[&str]) -> Option<String> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Never climb into an ancestor repository (e.g. when fixtures or a
+        // project live inside another git working tree).
+        .env("GIT_CEILING_DIRECTORIES", path.parent().unwrap_or(path))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -152,7 +155,7 @@ fn parse_last_commit(text: &str) -> (Option<i64>, Option<String>) {
     let time = parts.next().and_then(|s| s.trim().parse::<i64>().ok());
     let message = parts
         .next()
-        .map(|s| s.trim_end_matches(|c| c == '\r' || c == '\n'))
+        .map(|s| s.trim_end_matches(['\r', '\n']))
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     (time, message)

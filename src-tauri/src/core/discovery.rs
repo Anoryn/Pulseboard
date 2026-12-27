@@ -159,7 +159,7 @@ pub fn discover_projects(roots: &[String], ignores: &IgnoreConfig) -> Vec<Discov
     // Process ancestors before descendants so nested roots are skipped cleanly.
     let mut root_dirs: Vec<PathBuf> = roots
         .iter()
-        .map(|r| PathBuf::from(r))
+        .map(PathBuf::from)
         .filter(|p| {
             !std::fs::symlink_metadata(p)
                 .map(|m| m.file_type().is_symlink())

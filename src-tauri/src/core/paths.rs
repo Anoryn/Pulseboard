@@ -38,6 +38,14 @@ pub fn scan_cache_path() -> PathBuf {
     cache_dir().join("scan_cache.json")
 }
 
+pub fn rules_path() -> PathBuf {
+    cache_dir().join("rules.json")
+}
+
+pub fn db_path() -> PathBuf {
+    cache_dir().join("pulseboard.sqlite")
+}
+
 pub fn ensure_cache_dir() -> std::io::Result<PathBuf> {
     let dir = cache_dir();
     std::fs::create_dir_all(&dir)?;
@@ -68,8 +76,7 @@ pub fn load_config() -> AppConfig {
 
 pub fn save_config(config: &AppConfig) -> std::io::Result<()> {
     ensure_cache_dir()?;
-    let text = serde_json::to_string_pretty(config)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let text = serde_json::to_string_pretty(config).map_err(std::io::Error::other)?;
     std::fs::write(config_path(), text)
 }
 
@@ -86,18 +93,13 @@ pub fn normalize_path(path: &Path) -> String {
     let s = cleaned.to_string_lossy().replace('\\', "/");
     if cfg!(windows) {
         // Canonicalize letter case where possible (Windows paths are case-insensitive).
-        match std::fs::canonicalize(&cleaned) {
-            Ok(canon) => {
-                let c = canon.to_string_lossy().replace('\\', "/");
-                // Windows canonicalize yields \\?\C:\... prefix; strip it.
-                let c = c.strip_prefix("//?/").unwrap_or(&c);
-                return c.to_string();
-            }
-            Err(_) => s,
+        if let Ok(canon) = std::fs::canonicalize(&cleaned) {
+            let c = canon.to_string_lossy().replace('\\', "/");
+            // Windows canonicalize yields \\?\C:\... prefix; strip it.
+            return c.strip_prefix("//?/").unwrap_or(&c).to_string();
         }
-    } else {
-        s
     }
+    s
 }
 
 /// Short stable hash (hex) used as project id.

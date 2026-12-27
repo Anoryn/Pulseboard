@@ -71,8 +71,10 @@ pub struct IgnoreConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleConfig {
-    /// Days without activity before a project is considered stalled.
+    /// Days without activity before a clean project is considered stalled.
     pub stale_days: u64,
+    /// Days without activity at which pending issues escalate to attention.
+    pub attention_stale_days: u64,
     /// TODO count at or above this value triggers attention.
     pub todo_threshold: usize,
     pub check_readme: bool,
@@ -83,11 +85,74 @@ impl Default for RuleConfig {
     fn default() -> Self {
         Self {
             stale_days: 30,
+            attention_stale_days: 14,
             todo_threshold: 10,
             check_readme: true,
             check_tests: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ProjectStatus {
+    Attention,
+    Active,
+    Stalled,
+}
+
+impl ProjectStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProjectStatus::Attention => "该关注",
+            ProjectStatus::Active => "活跃中",
+            ProjectStatus::Stalled => "已搁置",
+        }
+    }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            ProjectStatus::Attention => 0,
+            ProjectStatus::Active => 1,
+            ProjectStatus::Stalled => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectAssessment {
+    pub status: ProjectStatus,
+    pub status_label: String,
+    /// Higher means more urgent; used for default dashboard ordering.
+    pub score: i32,
+    /// Short Chinese explanations, ordered by importance.
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardProject {
+    pub project: ProjectInfo,
+    pub assessment: ProjectAssessment,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardData {
+    pub projects: Vec<DashboardProject>,
+    pub config: AppConfig,
+    pub rules: RuleConfig,
+    pub cache_dir: String,
+    pub warnings: Vec<String>,
+    pub last_scan_at: Option<i64>,
+    pub scan_duration_ms: u64,
+    pub incremental: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanProgress {
+    pub phase: String,
+    pub current: usize,
+    pub total: usize,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

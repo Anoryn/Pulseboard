@@ -1,6 +1,6 @@
 use crate::core::discovery::{discover_projects, is_noise_dir};
 use crate::core::git::collect_git;
-use crate::core::model::{AppConfig, DiscoveredProject, GitInfo, ProjectInfo, ScanResult};
+use crate::core::model::{AppConfig, DiscoveredProject, GitInfo, ProjectInfo, ScanProgress, ScanResult};
 use crate::core::paths::{
     ensure_cache_dir, normalize_path, scan_cache_path, stable_id, system_drive_warning,
 };
@@ -8,12 +8,21 @@ use crate::core::static_info::{scan_static, StaticScan};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 type CacheMap = HashMap<String, ProjectInfo>;
 
 /// Scan roots stored in `cache/config.json`.
 pub fn scan_with_config(config: &AppConfig, incremental: bool) -> ScanResult {
+    scan_with_progress(config, incremental, |_| {})
+}
+
+/// Scan roots stored in `cache/config.json`, reporting progress for GUI consumers.
+pub fn scan_with_progress<F>(config: &AppConfig, incremental: bool, on_progress: F) -> ScanResult
+where
+    F: Fn(ScanProgress) + Sync,
+{
     let started = Instant::now();
     let mut warnings = Vec::new();
     if let Some(w) = system_drive_warning() {
@@ -27,8 +36,28 @@ pub fn scan_with_config(config: &AppConfig, incremental: bool) -> ScanResult {
         CacheMap::new()
     };
 
+    on_progress(ScanProgress {
+        phase: "discover".into(),
+        current: 0,
+        total: 0,
+        message: "正在发现项目根目录…".into(),
+    });
     let discovered = discover_projects(&config.roots, &config.ignore);
-    let projects = scan_discovered(&discovered, &cache, incremental);
+    on_progress(ScanProgress {
+        phase: "collect".into(),
+        current: 0,
+        total: discovered.len(),
+        message: format!("发现 {} 个项目，开始采集", discovered.len()),
+    });
+
+    let projects = scan_discovered_with_progress(&discovered, &cache, incremental, Some(&on_progress));
+
+    on_progress(ScanProgress {
+        phase: "persist".into(),
+        current: discovered.len(),
+        total: discovered.len(),
+        message: "正在写入缓存…".into(),
+    });
 
     if !cache_dir.as_os_str().is_empty() {
         save_cache(&projects);
@@ -76,10 +105,36 @@ fn scan_discovered(
     cache: &CacheMap,
     incremental: bool,
 ) -> Vec<ProjectInfo> {
+    scan_discovered_with_progress(discovered, cache, incremental, None::<&(dyn Fn(ScanProgress) + Sync)>)
+}
+
+fn scan_discovered_with_progress<F>(
+    discovered: &[DiscoveredProject],
+    cache: &CacheMap,
+    incremental: bool,
+    on_progress: Option<&F>,
+) -> Vec<ProjectInfo>
+where
+    F: Fn(ScanProgress) + Sync + ?Sized,
+{
     let now = chrono::Utc::now().timestamp();
+    let done = AtomicUsize::new(0);
+    let total = discovered.len();
     let mut projects: Vec<ProjectInfo> = discovered
         .par_iter()
-        .map(|d| build_project(d, cache, incremental, now))
+        .map(|d| {
+            let info = build_project(d, cache, incremental, now);
+            if let Some(cb) = on_progress {
+                let current = done.fetch_add(1, Ordering::Relaxed) + 1;
+                cb(ScanProgress {
+                    phase: "collect".into(),
+                    current,
+                    total,
+                    message: format!("正在采集 {}（{}/{}）", info.name, current, total),
+                });
+            }
+            info
+        })
         .collect();
     projects.sort_by(|a, b| a.path.cmp(&b.path));
     projects

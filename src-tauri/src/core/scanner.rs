@@ -1,0 +1,225 @@
+use crate::core::discovery::{discover_projects, is_noise_dir};
+use crate::core::git::collect_git;
+use crate::core::model::{AppConfig, DiscoveredProject, GitInfo, ProjectInfo, ScanResult};
+use crate::core::paths::{
+    ensure_cache_dir, normalize_path, scan_cache_path, stable_id, system_drive_warning,
+};
+use crate::core::static_info::{scan_static, StaticScan};
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Instant;
+
+type CacheMap = HashMap<String, ProjectInfo>;
+
+/// Scan roots stored in `cache/config.json`.
+pub fn scan_with_config(config: &AppConfig, incremental: bool) -> ScanResult {
+    let started = Instant::now();
+    let mut warnings = Vec::new();
+    if let Some(w) = system_drive_warning() {
+        warnings.push(w);
+    }
+
+    let cache_dir = ensure_cache_dir().unwrap_or_default();
+    let cache = if incremental {
+        load_cache()
+    } else {
+        CacheMap::new()
+    };
+
+    let discovered = discover_projects(&config.roots, &config.ignore);
+    let projects = scan_discovered(&discovered, &cache, incremental);
+
+    if !cache_dir.as_os_str().is_empty() {
+        save_cache(&projects);
+    }
+
+    let reused_count = projects.iter().filter(|p| p.cached).count();
+    ScanResult {
+        projects,
+        root_count: config.roots.len(),
+        incremental,
+        reused_count,
+        duration_ms: started.elapsed().as_millis() as u64,
+        cache_dir: normalize_path(&cache_dir),
+        warnings,
+    }
+}
+
+/// Scan arbitrary roots using the ignore rules from config (does not modify config roots).
+pub fn scan_projects(projects: &[DiscoveredProject], incremental: bool) -> ScanResult {
+    let started = Instant::now();
+    let mut warnings = Vec::new();
+    if let Some(w) = system_drive_warning() {
+        warnings.push(w);
+    }
+    let cache_dir = ensure_cache_dir().unwrap_or_default();
+    let cache = if incremental { load_cache() } else { CacheMap::new() };
+    let result_projects = scan_discovered(projects, &cache, incremental);
+    if !cache_dir.as_os_str().is_empty() {
+        save_cache(&result_projects);
+    }
+    let reused_count = result_projects.iter().filter(|p| p.cached).count();
+    ScanResult {
+        projects: result_projects,
+        root_count: 0,
+        incremental,
+        reused_count,
+        duration_ms: started.elapsed().as_millis() as u64,
+        cache_dir: normalize_path(&cache_dir),
+        warnings,
+    }
+}
+
+fn scan_discovered(
+    discovered: &[DiscoveredProject],
+    cache: &CacheMap,
+    incremental: bool,
+) -> Vec<ProjectInfo> {
+    let now = chrono::Utc::now().timestamp();
+    let mut projects: Vec<ProjectInfo> = discovered
+        .par_iter()
+        .map(|d| build_project(d, cache, incremental, now))
+        .collect();
+    projects.sort_by(|a, b| a.path.cmp(&b.path));
+    projects
+}
+
+fn build_project(
+    discovered: &DiscoveredProject,
+    cache: &CacheMap,
+    incremental: bool,
+    now: i64,
+) -> ProjectInfo {
+    let path = normalize_path(&discovered.path);
+    let id = stable_id(&path);
+    let name = discovered
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.clone());
+    let git = collect_git(&discovered.path);
+
+    // Fast metadata-only signature to decide whether file contents need re-reading.
+    let quick = quick_signature(&discovered.path);
+    let fingerprint = fingerprint_of(&path, &discovered.markers, &git, quick);
+
+    let cached_entry = if incremental {
+        cache.get(&id).filter(|old| old.fingerprint == fingerprint)
+    } else {
+        None
+    };
+
+    let (static_data, cached) = match cached_entry {
+        Some(old) => (
+            StaticScan {
+                todos: old.todos.clone(),
+                structure: old.structure.clone(),
+                last_modified: old.last_modified,
+                file_count: old.structure.file_count,
+                total_bytes: 0,
+            },
+            true,
+        ),
+        None => (scan_static(&discovered.path), false),
+    };
+
+    let todo_count = static_data.todos.len();
+    ProjectInfo {
+        id,
+        name,
+        path,
+        markers: discovered.markers.clone(),
+        git,
+        todos: static_data.todos,
+        todo_count,
+        structure: static_data.structure,
+        last_modified: static_data.last_modified,
+        fingerprint,
+        cached,
+        scanned_at: now,
+        error: None,
+    }
+}
+
+struct QuickSignature {
+    file_count: usize,
+    total_bytes: u64,
+    max_mtime: i64,
+}
+
+/// Metadata-only walk used by incremental refresh (no file contents are read).
+fn quick_signature(path: &Path) -> QuickSignature {
+    let mut sig = QuickSignature {
+        file_count: 0,
+        total_bytes: 0,
+        max_mtime: 0,
+    };
+    let walker = walkdir::WalkDir::new(path)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            !is_noise_dir(&name)
+        });
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        sig.file_count += 1;
+        if let Ok(meta) = entry.metadata() {
+            sig.total_bytes += meta.len();
+            if let Ok(modified) = meta.modified() {
+                if let Ok(ts) = modified.duration_since(std::time::UNIX_EPOCH) {
+                    sig.max_mtime = sig.max_mtime.max(ts.as_secs() as i64);
+                }
+            }
+        }
+    }
+    sig
+}
+
+fn fingerprint_of(
+    path: &str,
+    markers: &[String],
+    git: &GitInfo,
+    quick: QuickSignature,
+) -> String {
+    format!(
+        "v1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        path,
+        markers.join(","),
+        git.head_hash.as_deref().unwrap_or(""),
+        git.dirty_files,
+        git.stash_count,
+        git.ahead,
+        git.behind,
+        git.commits_30d,
+        git.last_commit_time.unwrap_or(0),
+        git.last_commit_message.as_deref().unwrap_or(""),
+        quick.file_count,
+        quick.total_bytes,
+        quick.max_mtime,
+    )
+}
+
+fn load_cache() -> CacheMap {
+    let path = scan_cache_path();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<CacheMap>(&text).unwrap_or_default(),
+        Err(_) => CacheMap::new(),
+    }
+}
+
+fn save_cache(projects: &[ProjectInfo]) {
+    let map: CacheMap = projects
+        .iter()
+        .map(|p| (p.id.clone(), p.clone()))
+        .collect();
+    if let Ok(text) = serde_json::to_string(&map) {
+        let _ = std::fs::write(scan_cache_path(), text);
+    }
+}

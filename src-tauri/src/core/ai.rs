@@ -8,48 +8,116 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(not(feature = "gui"))]
-use std::collections::HashMap;
-#[cfg(not(feature = "gui"))]
 use super::paths::scan_cache_path;
 #[cfg(not(feature = "gui"))]
-use super::rules::{assess_all, load_rules};
+use super::rules::{assess, load_rules};
+#[cfg(not(feature = "gui"))]
+use std::collections::HashMap;
 
 const LLAMA_HOST: &str = "127.0.0.1";
 const ALIAS: &str = "pulseboard";
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(75);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const CHAT_TIMEOUT: Duration = Duration::from_secs(60);
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 const MAX_MODELS: usize = 60;
 const MAX_SCAN_DEPTH: usize = 2;
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HTTP_METADATA: u64 = 64 * 1024;
 
 struct ManagedServer {
     child: Child,
     port: u16,
+    last_used: Instant,
 }
 
 static MANAGED: Mutex<Option<ManagedServer>> = Mutex::new(None);
+// llama-server is launched with one slot. Avoid queuing multiple expensive
+// requests, and keep the idle reaper from stopping an in-flight generation.
+static MODEL_BUSY: Mutex<()> = Mutex::new(());
+static STOP_GENERATION: AtomicUsize = AtomicUsize::new(0);
+static SERVICE_CHANGED: Condvar = Condvar::new();
 
 fn lock_managed() -> std::sync::MutexGuard<'static, Option<ManagedServer>> {
     MANAGED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn managed_on_port(port: u16) -> bool {
-    lock_managed()
-        .as_ref()
-        .is_some_and(|state| state.port == port)
+    let mut managed = lock_managed();
+    if let Some(state) = managed.as_mut() {
+        if matches!(state.child.try_wait(), Ok(Some(_))) {
+            managed.take();
+            SERVICE_CHANGED.notify_all();
+            return false;
+        }
+        return state.port == port;
+    }
+    false
 }
 
 fn kill_managed(state: Option<ManagedServer>) {
     if let Some(mut managed) = state {
         let _ = managed.child.kill();
         let _ = managed.child.wait();
+        SERVICE_CHANGED.notify_all();
     }
+}
+
+fn mark_used(port: u16) {
+    if let Some(server) = lock_managed().as_mut().filter(|s| s.port == port) {
+        server.last_used = Instant::now();
+    }
+}
+
+// One sleeping worker per managed process. Status checks do not reset its timer.
+// Stop or replacement wakes it immediately and it can never own an external service.
+fn release_when_idle(pid: u32, timeout: Duration) {
+    let mut guard = lock_managed();
+    while let Some(server) = guard.as_mut().filter(|s| s.child.id() == pid) {
+        let remaining = timeout.saturating_sub(server.last_used.elapsed());
+        if remaining.is_zero() {
+            if let Ok(_idle) = MODEL_BUSY.try_lock() {
+                kill_managed(guard.take());
+                return;
+            }
+            server.last_used = Instant::now();
+            continue;
+        }
+        guard = SERVICE_CHANGED
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
+fn begin_request(config: &AiConfig) -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    if !config.enabled {
+        return Err("按需推理已关闭，请先在「本地 AI」中启用并保存".into());
+    }
+    validate_config(config)?;
+    MODEL_BUSY
+        .try_lock()
+        .map_err(|_| "模型正在启动或分析中，请稍后重试".into())
+}
+
+pub fn validate_config(config: &AiConfig) -> Result<(), String> {
+    if config.port == 0 {
+        return Err("服务端口需在 1 到 65535 之间".into());
+    }
+    if !(512..=262144).contains(&config.context_size) {
+        return Err("上下文长度需在 512 到 262144 之间".into());
+    }
+    if !(0..=999).contains(&config.n_gpu_layers) {
+        return Err("GPU 卸载层数需在 0 到 999 之间".into());
+    }
+    Ok(())
 }
 
 fn env_nonempty(key: &str) -> Option<String> {
@@ -69,8 +137,8 @@ fn port_open(port: u16) -> bool {
 /// Discover `llama-server.exe`: env > config > app exe dir > PATH > WindowsApps.
 fn find_llama_exe(config: &AiConfig) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(value) = env_nonempty("PULSEBOARD_LLAMA_EXE")
-        .or_else(|| env_nonempty("PULSEBOARD_LLAMA_BIN"))
+    if let Some(value) =
+        env_nonempty("PULSEBOARD_LLAMA_EXE").or_else(|| env_nonempty("PULSEBOARD_LLAMA_BIN"))
     {
         candidates.push(PathBuf::from(value));
     }
@@ -104,21 +172,18 @@ fn find_llama_exe(config: &AiConfig) -> Option<PathBuf> {
     }
 
     // Also allow a configured directory containing llama-server.exe.
-    let expanded: Vec<PathBuf> = candidates
-        .into_iter()
-        .flat_map(|candidate| {
-            if candidate.is_dir() {
-                vec![
-                    candidate.join("llama-server.exe"),
-                    candidate.join("llama-server"),
-                    candidate.join("llama.exe"),
-                ]
-            } else {
-                vec![candidate]
-            }
-        })
-        .collect();
-    expanded.into_iter().find(|path| path.is_file())
+    candidates.into_iter().find_map(|candidate| {
+        if candidate.is_file() {
+            Some(candidate)
+        } else if candidate.is_dir() {
+            ["llama-server.exe", "llama-server", "llama.exe", "llama"]
+                .into_iter()
+                .map(|name| candidate.join(name))
+                .find(|path| path.is_file())
+        } else {
+            None
+        }
+    })
 }
 
 /// Recursively collect up to `MAX_SCAN_DEPTH` levels of `.gguf` files, sorted by path.
@@ -143,7 +208,7 @@ fn scan_gguf(models_dir: &Path) -> Vec<AiModelInfo> {
                 .and_then(|n| n.to_str())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if !name.ends_with(".gguf") {
+            if !is_dialog_model(&name) {
                 continue;
             }
             let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -178,6 +243,11 @@ fn is_embedding_or_reranker(name: &str) -> bool {
         || lower.contains("rerank")
 }
 
+fn is_dialog_model(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".gguf") && !lower.contains("mmproj") && !is_embedding_or_reranker(&lower)
+}
+
 fn is_chat_model(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains("instruct")
@@ -191,8 +261,20 @@ fn is_chat_model(name: &str) -> bool {
 /// Returns the resolved absolute model path and its short display name.
 fn resolve_model(config: &AiConfig, models: &[AiModelInfo]) -> Option<(PathBuf, String)> {
     let models_dir = PathBuf::from(&config.models_dir);
-    if let Some(requested) = config.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(requested) = config
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let direct = PathBuf::from(requested);
+        if !direct
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_dialog_model)
+        {
+            return None;
+        }
         if direct.is_absolute() && direct.is_file() {
             let name = direct
                 .file_name()
@@ -213,7 +295,7 @@ fn resolve_model(config: &AiConfig, models: &[AiModelInfo]) -> Option<(PathBuf, 
         let needle = requested.replace('\\', "/").to_ascii_lowercase();
         return models
             .iter()
-            .filter(|m| !m.is_mmproj) // never auto-resolve a projection file by name
+            .filter(|m| is_dialog_model(&m.name))
             .find(|m| {
                 let path = m.path.replace('\\', "/").to_ascii_lowercase();
                 path == needle
@@ -223,21 +305,11 @@ fn resolve_model(config: &AiConfig, models: &[AiModelInfo]) -> Option<(PathBuf, 
             .map(|m| (PathBuf::from(&m.path), m.name.clone()));
     }
 
-    // Prefer chat/instruct models, then other non-mmproj models, then embeddings as last resort.
-    let mut best: Option<(u8, &AiModelInfo)> = None;
-    for model in models.iter().filter(|m| !m.is_mmproj) {
-        let rank = if is_embedding_or_reranker(&model.name) {
-            2
-        } else if is_chat_model(&model.name) {
-            0
-        } else {
-            1
-        };
-        if best.is_none_or(|(best_rank, _)| rank < best_rank) {
-            best = Some((rank, model));
-        }
-    }
-    best.map(|(_, m)| (PathBuf::from(&m.path), m.name.clone()))
+    models
+        .iter()
+        .filter(|model| is_dialog_model(&model.name))
+        .min_by_key(|model| !is_chat_model(&model.name))
+        .map(|m| (PathBuf::from(&m.path), m.name.clone()))
 }
 
 fn spawn_hidden(program: &Path, args: &[String], log_path: &Path) -> std::io::Result<Child> {
@@ -249,6 +321,7 @@ fn spawn_hidden(program: &Path, args: &[String], log_path: &Path) -> std::io::Re
     let mut command = Command::new(program);
     command
         .args(args)
+        .env("LLAMA_ARG_OFFLINE", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(err));
@@ -304,16 +377,26 @@ fn http_request(
         .flush()
         .map_err(|e| format!("刷新本地模型请求失败: {}", e))?;
 
-    let mut reader = BufReader::new(&mut stream);
+    read_http_response(BufReader::new(&mut stream))
+}
+
+fn read_http_response(source: impl BufRead) -> Result<(u16, String), String> {
+    // A user-configured port might belong to an unrelated local application.
+    // Bound both the wire data and allocations before trusting reported sizes.
+    let mut reader = source.take(MAX_HTTP_METADATA + MAX_RESPONSE_BYTES as u64);
+    let oversized = "本地模型返回的响应过大";
     let mut status_line = String::new();
     reader
         .read_line(&mut status_line)
         .map_err(|e| format!("读取本地模型响应失败: {}", e))?;
+    if !status_line.starts_with("HTTP/") || status_line.len() as u64 > MAX_HTTP_METADATA {
+        return Err("本地服务未返回有效的 HTTP 响应".into());
+    }
     let status = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| format!("本地模型返回了无效的 HTTP 响应: {}", status_line.trim()))?;
+        .ok_or_else(|| "本地模型返回了无效的 HTTP 响应".to_string())?;
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
@@ -324,7 +407,10 @@ fn http_request(
             .map_err(|e| format!("读取本地模型响应头失败: {}", e))?
             == 0
         {
-            break;
+            return Err("本地模型返回的 HTTP 响应头不完整".to_string());
+        }
+        if reader.limit() < MAX_RESPONSE_BYTES as u64 {
+            return Err("本地模型返回的 HTTP 响应头过大".into());
         }
         let line = line.trim();
         if line.is_empty() {
@@ -354,32 +440,51 @@ fn http_request(
             if size == 0 {
                 break;
             }
-            let mut chunk = vec![0u8; size];
+            if size > MAX_RESPONSE_BYTES - bytes.len() {
+                return Err(oversized.into());
+            }
+            let start = bytes.len();
+            bytes.resize(start + size, 0);
             reader
-                .read_exact(&mut chunk)
+                .read_exact(&mut bytes[start..])
                 .map_err(|e| format!("读取分块响应内容失败: {}", e))?;
-            bytes.extend_from_slice(&chunk);
             let mut crlf = [0u8; 2];
             reader
                 .read_exact(&mut crlf)
                 .map_err(|e| format!("读取分块响应分隔符失败: {}", e))?;
+            if &crlf != b"\r\n" {
+                return Err("本地模型返回了无效的分块分隔符".into());
+            }
         }
     } else if let Some(len) = content_length {
+        if len > MAX_RESPONSE_BYTES {
+            return Err(oversized.into());
+        }
         bytes.resize(len, 0);
         reader
             .read_exact(&mut bytes)
             .map_err(|e| format!("读取本地模型响应体失败: {}", e))?;
     } else {
         reader
+            .take(MAX_RESPONSE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("读取本地模型响应体失败: {}", e))?;
+        if bytes.len() > MAX_RESPONSE_BYTES {
+            return Err(oversized.into());
+        }
     }
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 fn health_ok(port: u16) -> bool {
-    http_request(port, "GET", "/health", &[], None, HEALTH_TIMEOUT)
-        .is_ok_and(|(status, _)| (200..300).contains(&status))
+    http_request(port, "GET", "/health", &[], None, HEALTH_TIMEOUT).is_ok_and(|(status, body)| {
+        status == 200
+            && serde_json::from_str::<Value>(&body).is_ok_and(|v| {
+                v["status"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("ok"))
+            })
+    })
 }
 
 /// Inspect discovered executables, GGUF files, and local server status.
@@ -405,6 +510,13 @@ pub fn ai_status(config: &AiConfig) -> AiStatus {
 /// Reuse an already-listening server, or spawn a hidden managed llama-server.
 /// Never kills a pre-existing external server.
 pub fn ensure_server(config: &AiConfig) -> Result<AiStatus, String> {
+    let _busy = begin_request(config)?;
+    let status = start_or_reuse(config, STOP_GENERATION.load(AtomicOrdering::Acquire))?;
+    mark_used(config.port);
+    Ok(status)
+}
+
+fn start_or_reuse(config: &AiConfig, generation: usize) -> Result<AiStatus, String> {
     if port_open(config.port) || managed_on_port(config.port) {
         let mut status = ai_status(config);
         if status.running && !status.ready && port_open(config.port) {
@@ -414,14 +526,25 @@ pub fn ensure_server(config: &AiConfig) -> Result<AiStatus, String> {
                 status.ready = health_ok(config.port);
             }
         }
+        if !status.ready {
+            return Err(format!(
+                "端口 {} 已占用，但本地模型服务未就绪，请检查端口或稍后重试",
+                config.port
+            ));
+        }
         return Ok(status);
     }
 
-    let llama = find_llama_exe(config)
-        .ok_or_else(|| "未找到 llama-server.exe，请在「本地 AI」设置中指定路径".to_string())?;
+    let llama = find_llama_exe(config).ok_or_else(|| {
+        "未找到 llama.exe 或 llama-server.exe，请在「本地 AI」设置中指定路径".to_string()
+    })?;
     let models = scan_gguf(Path::new(&config.models_dir));
     let (model_path, _) = resolve_model(config, &models).ok_or_else(|| {
-        if config.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+        if config
+            .model
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty())
+        {
             format!(
                 "未在 {} 找到指定的 GGUF 模型：{}",
                 config.models_dir,
@@ -438,8 +561,15 @@ pub fn ensure_server(config: &AiConfig) -> Result<AiStatus, String> {
         .join("llama-pulseboard.log");
     let log_display = log_path.to_string_lossy().into_owned();
 
-    let args = vec![
-        "serve".to_string(),
+    let mut args = Vec::new();
+    // The unified llama CLI uses a subcommand. Standalone llama-server takes flags directly.
+    if llama
+        .file_stem()
+        .is_some_and(|s| s.eq_ignore_ascii_case("llama"))
+    {
+        args.push("serve".to_string());
+    }
+    args.extend([
         "--model".to_string(),
         model_path.to_string_lossy().into_owned(),
         "--alias".to_string(),
@@ -454,28 +584,49 @@ pub fn ensure_server(config: &AiConfig) -> Result<AiStatus, String> {
         "1".to_string(),
         "-ngl".to_string(),
         config.n_gpu_layers.to_string(),
-    ];
+    ]);
+    let mut managed = lock_managed();
+    if STOP_GENERATION.load(AtomicOrdering::Acquire) != generation {
+        return Err("本地模型启动已取消".into());
+    }
+    if managed.is_some() {
+        return Err("请先停止已有的托管服务".into());
+    }
     let child = spawn_hidden(&llama, &args, &log_path)
         .map_err(|e| format!("启动本地模型服务失败: {}；请查看日志: {}", e, log_display))?;
-    *lock_managed() = Some(ManagedServer {
+    let pid = child.id();
+    *managed = Some(ManagedServer {
         child,
         port: config.port,
+        last_used: Instant::now(),
     });
+    drop(managed);
+    thread::spawn(move || release_when_idle(pid, IDLE_TIMEOUT));
 
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
         if health_ok(config.port) {
-            let mut status = ai_status(config);
-            status.running = true;
-            status.managed = true;
-            status.ready = true;
-            return Ok(status);
+            if !managed_on_port(config.port) {
+                return Err("本地模型启动已取消".into());
+            }
+            return Ok(AiStatus {
+                llama_exe: Some(llama.to_string_lossy().into_owned()),
+                models_dir: config.models_dir.clone(),
+                models,
+                selected_model: model_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned()),
+                port: config.port,
+                running: true,
+                managed: true,
+                ready: true,
+            });
         }
         {
             let mut guard = lock_managed();
             let exited = match guard.as_mut() {
                 Some(state) if state.port == config.port => state.child.try_wait().ok().flatten(),
-                _ => None,
+                _ => return Err("本地模型启动已取消".into()),
             };
             if let Some(code) = exited {
                 kill_managed(guard.take());
@@ -488,7 +639,7 @@ pub fn ensure_server(config: &AiConfig) -> Result<AiStatus, String> {
         if Instant::now() >= deadline {
             kill_managed(lock_managed().take());
             return Err(format!(
-                "本地模型服务启动超时（30 秒），请查看日志: {}",
+                "本地模型服务启动超时（75 秒），请查看日志: {}",
                 log_display
             ));
         }
@@ -498,13 +649,13 @@ pub fn ensure_server(config: &AiConfig) -> Result<AiStatus, String> {
 
 /// Stop only the child spawned by Pulseboard.
 pub fn stop_server() -> Result<AiStatus, String> {
-    let stopped = lock_managed().take();
-    kill_managed(stopped);
+    cleanup_on_exit();
     Ok(ai_status(&load_config().ai))
 }
 
 /// Kill the managed child on application exit.
 pub fn cleanup_on_exit() {
+    STOP_GENERATION.fetch_add(1, AtomicOrdering::AcqRel);
     kill_managed(lock_managed().take());
 }
 
@@ -515,39 +666,36 @@ fn load_project_bundle(
     use super::db::Database;
 
     let db = Database::open_default().map_err(|e| format!("无法打开本地数据库: {}", e))?;
-    let snapshot = db
-        .load_snapshot()
-        .map_err(|e| format!("无法读取项目快照: {}", e))?;
-    let entry = snapshot
-        .into_iter()
-        .find(|d| d.project.id == project_id)
+    load_from_db(&db, project_id)
+}
+
+#[cfg(feature = "gui")]
+fn load_from_db(
+    db: &super::db::Database,
+    project_id: &str,
+) -> Result<(ProjectInfo, ProjectAssessment, Option<String>), String> {
+    let entry = db
+        .load_project(project_id)
+        .map_err(|e| format!("无法读取项目快照: {}", e))?
         .ok_or_else(|| format!("未找到项目：{}（请先执行一次扫描）", project_id))?;
-    let notes = db
-        .load_notes()
+    let note = db
+        .load_note(project_id)
         .map_err(|e| format!("无法读取项目备注: {}", e))?;
-    Ok((entry.project, entry.assessment, notes.get(project_id).cloned()))
+    Ok((entry.project, entry.assessment, note))
 }
 
 #[cfg(not(feature = "gui"))]
 fn load_project_bundle(
     project_id: &str,
 ) -> Result<(ProjectInfo, ProjectAssessment, Option<String>), String> {
-    let cache: HashMap<String, ProjectInfo> = std::fs::read_to_string(scan_cache_path())
+    let mut cache: HashMap<String, ProjectInfo> = std::fs::read_to_string(scan_cache_path())
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
     let project = cache
-        .get(project_id)
-        .cloned()
+        .remove(project_id)
         .ok_or_else(|| format!("未找到项目：{}（请先执行一次扫描）", project_id))?;
-    let assessment = assess_all(
-        std::slice::from_ref(&project),
-        &load_rules(),
-        chrono::Utc::now().timestamp(),
-    )
-    .pop()
-    .map(|d| d.assessment)
-    .ok_or_else(|| "无法评估项目状态".to_string())?;
+    let assessment = assess(&project, &load_rules(), chrono::Utc::now().timestamp());
     let note = load_config().notes.get(project_id).cloned();
     Ok((project, assessment, note))
 }
@@ -556,7 +704,11 @@ fn clip(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-fn build_prompt(project: &ProjectInfo, assessment: &ProjectAssessment, note: Option<&str>) -> String {
+fn build_prompt(
+    project: &ProjectInfo,
+    assessment: &ProjectAssessment,
+    note: Option<&str>,
+) -> String {
     let mut prompt = String::new();
     prompt.push_str(
         "你是 Pulseboard 的本地项目分析助手。请仅依据下面的信息，用简洁中文写 2~4 句项目现状总结，并给出一条可执行的下一步建议；不要编造事实，不要使用 Markdown 标题。\n",
@@ -606,13 +758,27 @@ fn build_prompt(project: &ProjectInfo, assessment: &ProjectAssessment, note: Opt
     if !project.structure.tech_stack.is_empty() {
         prompt.push_str(&format!(
             "技术栈：{}\n",
-            project.structure.tech_stack.iter().take(10).cloned().collect::<Vec<_>>().join("、")
+            project
+                .structure
+                .tech_stack
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、")
         ));
     }
     if !project.structure.languages.is_empty() {
         prompt.push_str(&format!(
             "主要语言：{}\n",
-            project.structure.languages.iter().take(10).cloned().collect::<Vec<_>>().join("、")
+            project
+                .structure
+                .languages
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、")
         ));
     }
     if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) {
@@ -629,6 +795,7 @@ fn chat_request_body(system: &str, user: &str) -> String {
             {"role": "user", "content": user}
         ],
         "temperature": 0.3,
+        "chat_template_kwargs": { "enable_thinking": false },
         "max_tokens": 320,
         "stream": false
     })
@@ -655,25 +822,37 @@ fn parse_chat_content(body: &str) -> Result<String, String> {
 
 /// Analyze a scanned project using the on-demand local model.
 pub fn analyze_project(config: &AiConfig, project_id: &str) -> Result<AiAnalysis, String> {
-    let status = ensure_server(config)?;
-    if !status.ready {
-        return Err(format!(
-            "本地模型服务未就绪（/health 未响应），请检查端口 {}",
-            config.port
-        ));
+    analyze_with(config, project_id, load_project_bundle)
+}
+
+fn analyze_with(
+    config: &AiConfig,
+    project_id: &str,
+    load: impl FnOnce(&str) -> Result<(ProjectInfo, ProjectAssessment, Option<String>), String>,
+) -> Result<AiAnalysis, String> {
+    let _busy = begin_request(config)?;
+    let generation = STOP_GENERATION.load(AtomicOrdering::Acquire);
+    let (project, assessment, note) = load(project_id)?;
+    let status = start_or_reuse(config, generation)?;
+    if STOP_GENERATION.load(AtomicOrdering::Acquire) != generation {
+        return Err("本地分析已取消".into());
     }
-    let (project, assessment, note) = load_project_bundle(project_id)?;
     let prompt = build_prompt(&project, &assessment, note.as_deref());
     let system = "你是本地运行的中文项目分析助手，回答须简洁、客观、可执行。";
     let payload = chat_request_body(system, &prompt);
-    let (http_status, body) = http_request(
+    let response = http_request(
         config.port,
         "POST",
         "/v1/chat/completions",
         &[("Content-Type", "application/json")],
         Some(payload.as_bytes()),
         CHAT_TIMEOUT,
-    )?;
+    );
+    mark_used(config.port);
+    if STOP_GENERATION.load(AtomicOrdering::Acquire) != generation {
+        return Err("本地分析已取消".into());
+    }
+    let (http_status, body) = response?;
     if !(200..300).contains(&http_status) {
         return Err(format!(
             "本地模型请求失败（HTTP {}）：{}",
@@ -694,16 +873,16 @@ pub fn analyze_project(config: &AiConfig, project_id: &str) -> Result<AiAnalysis
 mod tests {
     use super::*;
     use crate::core::model::AppConfig;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
     #[cfg(feature = "gui")]
     use crate::core::model::{GitInfo, StructureInfo, TodoItem};
     #[cfg(feature = "gui")]
     use std::net::TcpListener;
     #[cfg(feature = "gui")]
     use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicU64, Ordering};
     #[cfg(feature = "gui")]
     use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -720,7 +899,13 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
-            let path = base.join(format!("ai-test-{}-{}-{}-{}", tag, std::process::id(), nanos, n));
+            let path = base.join(format!(
+                "ai-test-{}-{}-{}-{}",
+                tag,
+                std::process::id(),
+                nanos,
+                n
+            ));
             std::fs::create_dir_all(&path).expect("create scratch dir");
             Self { path }
         }
@@ -753,7 +938,10 @@ mod tests {
         assert_eq!(ai.n_gpu_layers, 99);
 
         let app: AppConfig = serde_json::from_str(r#"{"roots":[]}"#).expect("parse AppConfig");
-        assert_eq!(serde_json::to_value(&app.ai).unwrap(), serde_json::to_value(&ai).unwrap());
+        assert_eq!(
+            serde_json::to_value(&app.ai).unwrap(),
+            serde_json::to_value(&ai).unwrap()
+        );
 
         let partial: AiConfig = serde_json::from_str(
             r#"{"enabled":true,"port":12345,"model":"gemma.gguf","unknown_field":1}"#,
@@ -788,16 +976,11 @@ mod tests {
             ..AiConfig::default()
         };
         let models = scan_gguf(Path::new(&config.models_dir));
-        assert_eq!(models.len(), 5);
+        assert_eq!(models.len(), 2);
         assert!(models.windows(2).all(|w| w[0].path <= w[1].path));
-        assert_eq!(
-            models
-                .iter()
-                .filter(|m| m.is_mmproj)
-                .map(|m| m.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["mmproj-gemma-4-12b.gguf"]
-        );
+        assert!(models
+            .iter()
+            .all(|m| !m.is_mmproj && is_dialog_model(&m.name)));
         assert!(models.iter().all(|m| m.size_bytes > 0));
 
         let (selected, name) = resolve_model(&config, &models).expect("auto-pick chat model");
@@ -821,15 +1004,95 @@ mod tests {
         assert!(resolve_model(&mmproj, &models).is_none());
 
         let status = ai_status(&config);
-        assert_eq!(status.models.len(), 5);
-        assert_eq!(status.selected_model.as_deref(), Some("gemma-4-12b-it-qat-q4_0.gguf"));
+        assert_eq!(status.models.len(), 2);
+        assert_eq!(
+            status.selected_model.as_deref(),
+            Some("gemma-4-12b-it-qat-q4_0.gguf")
+        );
         assert!(!status.running);
         assert!(!status.managed);
     }
 
     #[test]
+    fn disabled_ai_rejects_start_and_analysis_before_accessing_any_service() {
+        let config = AiConfig::default();
+        assert!(ensure_server(&config).unwrap_err().contains("已关闭"));
+        assert!(analyze_project(&config, "missing")
+            .unwrap_err()
+            .contains("已关闭"));
+    }
+
+    #[test]
+    fn auxiliary_models_are_never_selected_even_by_absolute_path() {
+        let dir = ScratchDir::new("auxiliary");
+        let mut config = AiConfig {
+            models_dir: dir.path.to_string_lossy().into_owned(),
+            ..AiConfig::default()
+        };
+        for name in [
+            "bge-m3.gguf",
+            "foo-embed.gguf",
+            "reranker.gguf",
+            "mmproj-demo.gguf",
+        ] {
+            let path = dir.write_gguf(name);
+            config.model = Some(path.to_string_lossy().into_owned());
+            assert!(resolve_model(&config, &[]).is_none());
+        }
+        config.model = None;
+        let models = scan_gguf(&dir.path);
+        assert!(models.is_empty());
+        assert!(resolve_model(&config, &models).is_none());
+    }
+
+    #[test]
+    fn invalid_ai_settings_do_not_launch_the_service() {
+        let enabled = AiConfig {
+            enabled: true,
+            ..AiConfig::default()
+        };
+        assert!(validate_config(&enabled).is_ok());
+        for invalid in [
+            AiConfig {
+                port: 0,
+                ..enabled.clone()
+            },
+            AiConfig {
+                context_size: 0,
+                ..enabled.clone()
+            },
+            AiConfig {
+                n_gpu_layers: -1,
+                ..enabled
+            },
+        ] {
+            assert!(validate_config(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn http_response_limits_are_checked_before_allocation() {
+        let read = |s: &str| read_http_response(s.as_bytes());
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let ok = format!("{chunked}2\r\nOK\r\n3\r\n好\r\n0\r\n\r\n");
+        assert_eq!(read(&ok).unwrap(), (200, "OK好".into()));
+        assert!(read(&format!("{chunked}40000000\r\n"))
+            .unwrap_err()
+            .contains("过大"));
+        assert!(read(&format!("{chunked}2\r\nOKxx0\r\n\r\n")).is_err());
+        assert!(
+            read("HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\n\r\n")
+                .unwrap_err()
+                .contains("过大")
+        );
+        assert!(read("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi").is_err());
+        assert!(read("not-http 200 OK\r\n\r\n").is_err());
+    }
+
+    #[test]
     fn parse_chat_content_handles_valid_and_invalid_responses() {
-        let body = r#"{"choices":[{"message":{"role":"assistant","content":"  项目进展良好。  "}}]}"#;
+        let body =
+            r#"{"choices":[{"message":{"role":"assistant","content":"  项目进展良好。  "}}]}"#;
         assert_eq!(parse_chat_content(body).unwrap(), "项目进展良好。");
         assert!(parse_chat_content(r#"{"choices":[]}"#).is_err());
         assert!(parse_chat_content("not json").is_err());
@@ -845,6 +1108,7 @@ mod tests {
         let model_file = dir.write_gguf("demo-chat.gguf");
         let config = AiConfig {
             models_dir: dir.path.to_string_lossy().into_owned(),
+            enabled: true,
             model: Some("demo-chat.gguf".into()),
             ..AiConfig::default()
         };
@@ -893,10 +1157,14 @@ mod tests {
                     assert_eq!(value["messages"][0]["role"], "system");
                     assert_eq!(value["messages"][1]["role"], "user");
                     assert_eq!(value["temperature"], 0.3);
+                    assert_eq!(value["chat_template_kwargs"]["enable_thinking"], false);
                     assert_eq!(value["max_tokens"], 320);
                     assert_eq!(value["stream"], false);
-                    *prompt_out.lock().unwrap_or_else(|e| e.into_inner()) =
-                        value["messages"][1]["content"].as_str().unwrap_or_default().to_string();
+                    *prompt_out.lock().unwrap_or_else(|e| e.into_inner()) = value["messages"][1]
+                        ["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
                     ("200 OK", r#"{"choices":[{"message":{"content":"  总结：项目健康，建议先处理 TODO。  "}}]}"#.to_string())
                 } else {
                     ("404 Not Found", "{}".to_string())
@@ -912,7 +1180,11 @@ mod tests {
             }
         });
 
-        let project_id = format!("ai-mock-test-{}-{}", std::process::id(), TEST_SEQ.fetch_add(1, Ordering::Relaxed));
+        let project_id = format!(
+            "ai-mock-test-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         let project = ProjectInfo {
             id: project_id.clone(),
             name: "Pulseboard 测试项目".into(),
@@ -951,51 +1223,26 @@ mod tests {
             score: 35,
             reasons: vec!["近期活跃".into()],
         };
-        {
-            let db = Database::open_default().expect("open default db");
-            drop(db);
-            // Insert only this test's row so existing user data is untouched.
-            let conn = rusqlite::Connection::open(super::super::paths::db_path()).unwrap();
-            conn.execute(
-                "INSERT OR REPLACE INTO projects
-                    (id, name, path, status, score, data_json, assessment_json, scanned_at)
-                 VALUES (?1, ?2, ?3, 'active', 35, ?4, ?5, 1700000000)",
-                rusqlite::params![
-                    project.id,
-                    project.name,
-                    project.path,
-                    serde_json::to_string(&project).unwrap(),
-                    serde_json::to_string(&assessment).unwrap(),
-                ],
-            )
+        let db = Database::open(&dir.path.join("mock.sqlite")).unwrap();
+        db.save_snapshot(&[project], &[(project_id.clone(), assessment)])
             .unwrap();
-            conn.execute(
-                "INSERT OR REPLACE INTO notes (project_id, content, updated_at) VALUES (?1, ?2, 1700000000)",
-                rusqlite::params![project_id, "下周发布测试版"],
-            )
-            .unwrap();
-        }
-
-        let analysis = analyze_project(&config, &project_id).expect("analyze via mock");
+        db.save_note(&project_id, "下周发布测试版").unwrap();
+        let analysis = analyze_with(&config, &project_id, |id| load_from_db(&db, id))
+            .expect("analyze via mock");
         assert_eq!(analysis.project_id, project_id);
         assert_eq!(analysis.model, "demo-chat.gguf");
         assert_eq!(analysis.summary, "总结：项目健康，建议先处理 TODO。");
         assert!(analysis.created_at > 0);
-        let prompt = seen_prompt.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let prompt = seen_prompt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         assert!(prompt.contains("Pulseboard 测试项目"));
         assert!(prompt.contains("活跃中"));
         assert!(prompt.contains("补齐单元测试"));
         assert!(prompt.contains("Tauri"));
         assert!(prompt.contains("下周发布测试版"));
 
-        // Clean up only the rows created by this test.
-        {
-            let conn = rusqlite::Connection::open(super::super::paths::db_path()).unwrap();
-            conn.execute("DELETE FROM projects WHERE id = ?1", [&project_id])
-                .unwrap();
-            conn.execute("DELETE FROM notes WHERE project_id = ?1", [&project_id])
-                .unwrap();
-        }
         // Mock server must be reused, never owned/killed by Pulseboard.
         let status = ai_status(&config);
         assert!(status.running);

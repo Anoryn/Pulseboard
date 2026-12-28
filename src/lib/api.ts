@@ -46,6 +46,7 @@ export interface ProjectInfo {
   path: string;
   markers: string[];
   git: GitInfo;
+  /** Preview of the first 30 entries. todo_count includes remaining entries. */
   todos: TodoItem[];
   todo_count: number;
   structure: StructureInfo;
@@ -87,6 +88,7 @@ export interface AppConfig {
   refresh_interval_sec: number;
   rules: RuleConfig;
   notes: Record<string, string>;
+  ai: AiConfig;
 }
 
 export interface DashboardData {
@@ -191,6 +193,10 @@ export function updateConfig(config: AppConfig): Promise<AppConfig> {
 
 export function updateRules(rules: RuleConfig): Promise<RuleConfig> {
   return call<RuleConfig>('update_rules', { rules });
+}
+
+export function pickProjectFolder(): Promise<string | null> {
+  return call<string | null>('pick_project_folder');
 }
 
 export function revealInExplorer(path: string): Promise<void> {

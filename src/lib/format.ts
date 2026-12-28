@@ -35,9 +35,11 @@ export function formatExactTime(seconds: number | null | undefined): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+const numberFormat = new Intl.NumberFormat('zh-CN');
+
 export function formatNumber(value: number): string {
   if (!Number.isFinite(value)) return '—';
-  return value.toLocaleString('zh-CN');
+  return numberFormat.format(value);
 }
 
 export function formatDuration(ms: number): string {

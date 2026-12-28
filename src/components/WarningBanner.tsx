@@ -13,7 +13,7 @@ export function WarningBanner({ warnings, onDismiss }: WarningBannerProps) {
         <IconWarning size={18} />
       </span>
       <div className="warning-banner__content">
-        <strong>便携数据目录提醒</strong>
+        <strong>扫描与存储提醒</strong>
         {warnings.map((warning, index) => (
           <p key={`${warning}-${index}`}>{warning}</p>
         ))}

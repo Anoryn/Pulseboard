@@ -1,6 +1,13 @@
 # Pulseboard
 
-本地优先的个人项目仪表盘（Windows 11 / Tauri 2 + Rust + SQLite + React/TS）。零手工录入，所有信息从项目目录自动采集；对被管理的项目目录严格只读。
+本地优先的个人项目仪表盘（Windows 11 / Tauri 2 + Rust + SQLite + React/TS）。只读扫描项目目录，汇总 Git 状态、待办标记、技术栈和最近活动。扫描和评分无需启动任何模型。
+
+## 快速开始
+
+1. 在可写目录运行 `pulseboard.exe`。首次启动点击「选择项目目录」，或选择「手动输入路径」。已有项目时可在「根目录与忽略」继续添加。
+2. 点击总览中的状态数字筛选项目，再点一次取消。按 `Ctrl+K` 搜索名称、路径、语言或技术栈，按 `Esc` 清空搜索。大列表每次显示 60 个项目，筛选和排序覆盖所有结果。
+3. 点击卡片或列表行查看详情。按 `Ctrl+Enter` 保存备注，清空后保存可删除备注。点击项目路径在资源管理器中定位。按 `Esc` 关闭详情并返回原来的项目。
+4. 需要中文摘要时，按下文的「本地 AI」说明启用。本地模型默认关闭，安装包不包含模型。
 
 ## 目录结构
 
@@ -42,7 +49,7 @@ E:\Anoryn\Pulseboard\
 ## 便携式存储约定
 
 - 开发时：`cache\` 位于源码根目录（如 `E:\Anoryn\Pulseboard\cache`）；打包后：位于 exe 同目录。当前项目固定位于 `E:\Anoryn\Pulseboard`，不再使用 D 盘旧路径。
-- 不使用 `%APPDATA%`、用户目录或系统临时目录；检测到位于 C 盘时输出明显迁移警告。
+- 应用持久化数据集中在便携目录，配置、规则和增量缓存均在同目录写完后原子替换。检测到数据目录位于 C 盘时会提示迁移。
 - Tauri 应用目录通过 `appDirectoriesOverride` 指向 `./cache`，窗口创建时显式指定 `cache\webview` 作为 WebView2 用户数据目录；数据库、配置、日志均在同一目录。
 - 数据目录可通过 `PULSEBOARD_CACHE` 环境变量覆盖（仅用于测试/迁移）。
 
@@ -68,7 +75,7 @@ cd E:\Anoryn\Pulseboard
 pnpm install --config.strict-dep-builds=false
 pnpm build                                      # tsc + vite 构建前端
 cd src-tauri
-cargo test --features gui --lib                 # 30 项单测（含规则引擎与 SQLite）
+cargo test --features gui --lib                 # 核心单测（含规则引擎与 SQLite）
 cargo clippy --features gui --all-targets -- -D warnings
 cargo build --features gui --bin pulseboard     # 生成桌面应用
 cargo tauri dev --features gui                  # 开发模式运行（前端热更新）
@@ -87,7 +94,7 @@ cargo tauri dev --features gui                  # 开发模式运行（前端热
 cd E:\Anoryn\Pulseboard
 pnpm build
 cd src-tauri
-cargo test --features gui --lib                 # 32 项单测
+cargo test --features gui --lib                 # 核心单测
 cargo clippy --features gui --all-targets -- -D warnings
 ```
 
@@ -103,40 +110,57 @@ cargo clippy --features gui --all-targets -- -D warnings
 
 ```bash
 cd E:\Anoryn\Pulseboard
-pnpm build                                     # 前端类型检查与构建
-pnpm tauri build                               # 生成 MSI 安装包
+pnpm.cmd run build                             # 前端类型检查与构建
+pnpm.cmd tauri build --bundles msi             # 在 Windows PowerShell 生成 MSI 安装包
 cd src-tauri
-cargo test --features gui --lib                # 32 项核心单测
-cargo test --features gui --bins               # 1 项命令解析单测
+cargo test --features gui --lib                # 核心单测
+cargo test --features gui --bins               # 命令解析单测
 cargo clippy --features gui --all-targets -- -D warnings
 ```
 
 - `tauri.conf.json` 的 `build.features = ["gui"]` 确保打包选择 GUI 主程序（`pulseboard.exe`）而非 CLI；`bundle.icon` 指向多尺寸 `icons/icon.ico` 与 `icons/icon.png`。
-- 产物：`src-tauri\target\release\bundle\msi\Pulseboard_0.1.0_x64_en-US.msi`（约 6.25 MiB，含 GUI 主程序与产品图标）。
+- 产物：`src-tauri\target\release\bundle\msi\Pulseboard_0.1.0_x64_en-US.msi`（约 6.6 MiB，含桌面程序、命令行工具与产品图标）。
 - CLI 端到端验收（3 个 fixture 仓库，独立 `PULSEBOARD_CACHE`）：首次增量扫描 3 项目 / 6 TODO / 215ms，二次增量复用 3 项缓存 / 204ms，全量扫描 199ms，加入忽略规则后 2 项目 / 5 TODO / 156ms，全程无警告。
 - 便携目录约定：打包后 `cache\` 位于 exe 同目录。若安装到 `Program Files` 导致普通用户不可写，请将程序整体复制到可写目录后运行，或通过 `PULSEBOARD_CACHE` 指定数据目录。
 - 编辑器定位：`PULSEBOARD_EDITOR` 支持带引号路径与参数，Windows 下 `.cmd/.bat` 启动器经 `cmd /C` 调用；备注以 SQLite 为权威存储，`config.json` 为同步镜像。
 
-## M5 性能优化与按需本地 AI
+## 扫描、缓存与界面性能
 
-### 性能优化（基准：E:\Anoryn 下 9 个真实项目）
+- 项目发现和静态采集共用忽略规则。可按目录名、文件名或绝对路径排除项目及内部文件。排除内容不会参与待办、语言、依赖或测试统计。Git 未提交数仍是整个仓库的状态。缺失的根目录会在界面和 CLI 的 `warnings` 中提示。
+- 元数据只遍历一次，目录层级并行处理。Git 信息与文件统计同时采集，提交或暂存变化无需重新读取未改动的源码。按遍历顺序分批查找待办，最多保留每个项目的前 300 条。快照和 CLI 保留这些条目，桌面详情加载前 30 条并提示剩余数量。
+- 增量指纹包含目录、文件名、大小、高精度修改时间及工作流目录状态。旧版指纹会在第一次扫描时自动更新。缓存命中时仍刷新 Git 状态，项目数据不变时跳过扫描缓存重写。若外部工具同时保留文件名、长度及修改时间，建议运行 CLI 的 `scan --full`。
+- 后台进度通知按约 40 毫秒节流。保存根目录或规则时若扫描尚未完成，会合并为下一次刷新。只改刷新间隔不会触发全盘重扫。设置页和详情按需加载。
 
-- 后端：`static_info.rs` 采用字节级 TODO 预筛选（绝大多数文件不再分配 UTF-8 字符串或跑正则）、扩展名 `match` 查表、manifest 单次解析复用、移除重复 README 目录枚举；`discovery.rs` 消除忽略规则启用时的逐目录 `canonicalize`；`scanner.rs` 缓存内容一致跳过写入并原子 rename、进度事件 40ms 节流；`main.rs` 复用 SQLite 连接并避免扫描后二次评估。
-- 前端：`ProjectCard`/`ProjectList` 使用 `React.memo`、预计算小写搜索索引、设置/规则/详情/AI 页面懒加载与 React vendor 分包；首屏 JS 从 278.7 kB 降至 255.5 kB（-8.3%）。
-- 实测（CLI debug，`PULSEBOARD_CACHE=cache/bench`）：全量 4208ms → 3547ms（约 -16%，多次均值约 -22%）；增量 1400~1455ms → 1308~1333ms（约 -7%）。增量剩余耗时主要在 159k 文件的目录枚举与 git 子进程。
+### 本机对照结果（2026-12-28）
 
-### 按需本地 AI（llama.cpp）
+用同一台机器、同一批 10 个项目（126,835 个文件）交替运行原基准程序和本次 release CLI，各 5 轮。每轮先全量、再增量，各用独立缓存。下表为 `duration_ms` 中位数，不含进程启动和打印 JSON 的时间。文件系统缓存和机器负载会影响结果。
 
-- 默认 `enabled=false`、不随启动拉起任何模型；仅在「本地 AI」页点击「启动模型」或详情抽屉点击「AI 洞察」时按需调用 `llama-server.exe`。
-- 模型根目录默认 `E:\AIModels`（不复制、不打包 GGUF，保持便携 cache 轻量）；支持 `PULSEBOARD_LLAMA_EXE` / `PULSEBOARD_LLAMA_BIN`、配置页指定可执行文件、自动扫描两层 `.gguf`（排除 mmproj 与 bge 嵌入/重排模型）、默认端口 9940、上下文 4096、`-ngl 99`。
-- 服务仅绑定 `127.0.0.1`；端口已监听则复用外部服务，仅回收由 Pulseboard 自启的子进程（窗口销毁时清理）；日志写入 `cache\logs\llama-pulseboard.log`；分析请求 POST `/v1/chat/completions`，基于项目状态、Git 指标、最多 12 条 TODO、技术栈与备注生成中文洞察。
-- 配置保存在 `cache\config.json` 的 `ai` 字段；旧配置文件无该字段时自动回退默认值。
+| 扫描模式 | 原基准 | 本次 | 耗时下降 |
+| --- | ---: | ---: | ---: |
+| 全量 | 3,703 ms | 512 ms | 86.2% |
+| 增量 | 1,645 ms | 473 ms | 71.2% |
 
-### 当前前置条件（尚未具备）
+增量每轮复用 10 个项目。末轮按项目 ID 比对，除 `scanned_at`、`cached`、`fingerprint` 外，所有项目字段一致。可在 PowerShell 中用独立目录复测当前版本，替换示例项目路径即可。
 
-1. 需在「本地 AI」设置中指定本机 `llama-server.exe` 路径（或设置 `PULSEBOARD_LLAMA_EXE`）；本机 PATH 中目前未检出该可执行文件。
-2. 需在 `E:\AIModels` 中选定用于对话的 GGUF 模型（现有 `Gemma-4-12B` / `Inkling-2-Mini` 等为 7~8.7 GB，需相应显存或内存；`bge-m3` 与 `bge-reranker-v2-m3` 为嵌入/重排模型，不会被自动选为对话模型）。
-3. 尚未实现流式输出、请求取消、批量项目洞察、嵌入检索（RAG）与离线模型下载管理。
+```powershell
+$env:PULSEBOARD_CACHE = Join-Path $PWD 'src-tauri\target\bench'
+$cli = '.\src-tauri\target\release\pulseboard-cli.exe'
+foreach ($mode in '--full', '--incremental') {
+    & $cli scan --root 'E:\Projects' $mode | ConvertFrom-Json |
+        Select-Object duration_ms, reused_count, root_count, warnings
+}
+```
+
+## 本地 AI（llama.cpp）
+
+1. 准备支持对话的 GGUF 和 `llama.exe` 或 `llama-server.exe`。程序会查找环境变量 `PULSEBOARD_LLAMA_EXE` / `PULSEBOARD_LLAMA_BIN`、配置中的路径、程序目录、PATH 和 WindowsApps。统一版使用 `llama serve`，独立服务器直接传参。
+2. 打开「本地 AI」，确认可执行文件和模型目录。默认扫描 `E:\AIModels` 及下两层，按文件名排除常见视觉投影、嵌入及重排文件。更换目录后保存并重新选择模型。支持自动选择和手动指定，模型保留在原处。
+3. 开启「启用按需推理」并保存。在详情页点击「AI 洞察」即可按需加载，也可在设置中点击「启动模型」。查看状态不会启动模型。托管进程空闲 5 分钟、配置改变、关闭功能或退出应用时自动停止。手动停止仅影响 Pulseboard 启动的进程。
+4. 默认参数为 `127.0.0.1:9940`、上下文 4096、GPU 卸载 99 层、单并发。显存不足时可以降低卸载层数，设为 0 使用 CPU。启动超时为 75 秒，日志在 `cache\logs\llama-pulseboard.log`。
+
+若该端口已有外部服务，程序会检查 `/health` 是否返回正常状态，并通过 `/v1/chat/completions` 请求分析。请只使用可信的本机服务。分析会发送项目名称、状态及依据、Git 指标与最近提交摘要、技术栈、最多 12 条待办示例和已保存备注的前 600 个字符。外部服务的模型和数据处理方式由该服务控制。
+
+本机已用 WindowsApps 中的 `llama.exe` 和 `gemma-4-12b-it-qat-q4_0.gguf` 验证中文摘要。模型加载时间、推理速度及生成内容会因机器和项目而异。当前为单项目一次性返回，未提供流式输出、批量分析或模型下载管理。
 
 ## 状态规则（M2）
 
@@ -152,4 +176,4 @@ cargo clippy --features gui --all-targets -- -D warnings
 2. 嵌套项目仅保留最外层（monorepo 视为一个项目），不递归进入 `node_modules`/`.git`/`vendor`/`dist`/`target` 等噪声及隐藏目录。
 3. 脏文件数 = `git status --porcelain=v2 -uall` 的非分支行数（含未跟踪文件）；所有 git 调用带 `--no-optional-locks`、`GIT_OPTIONAL_LOCKS=0` 与 `GIT_CEILING_DIRECTORIES`（不向上穿越父仓库），不写 `.git/index`。
 4. TODO/FIXME/HACK 仅扫描常见代码/文本扩展名，单文件上限 512KB，单项目最多 300 条；依赖清单只读解析 5 类常见 manifest，不运行包管理器。
-5. 增量指纹 = 规范化路径 + 特征 + git 状态/HEAD + 文件数/总字节/最大 mtime；指纹未变则复用 TODO 与结构缓存，git 信息仍实时刷新。
+5. 增量扫描按文件元数据校验静态缓存。Git 指标单独实时采集，项目路径决定持久化 ID。

@@ -1,5 +1,7 @@
 pub mod core {
     pub mod ai;
+    #[cfg(feature = "gui")]
+    pub mod db;
     pub mod discovery;
     pub mod git;
     pub mod model;
@@ -7,8 +9,6 @@ pub mod core {
     pub mod rules;
     pub mod scanner;
     pub mod static_info;
-    #[cfg(feature = "gui")]
-    pub mod db;
 }
 
 pub use core::model::{AppConfig, ProjectInfo, ScanResult, TodoItem};

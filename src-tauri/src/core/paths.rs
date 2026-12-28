@@ -1,4 +1,5 @@
 use crate::core::model::AppConfig;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Portable cache directory:
@@ -13,21 +14,21 @@ pub fn cache_dir() -> PathBuf {
     }
 
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-    let exe_dir = exe.parent().unwrap_or(Path::new("."));
+    cache_for_exe(&exe, Path::new(env!("CARGO_MANIFEST_DIR")))
+}
 
-    // When running via `cargo run`, the exe lives in <source>/target/{debug,release}.
-    // Resolve to the source root (parent of src-tauri) rather than target/debug/cache.
-    let is_dev_target = exe_dir
-        .components()
-        .any(|c| matches!(c.as_os_str().to_str(), Some("target")));
-    if is_dev_target {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        if let Some(source_root) = manifest_dir.parent() {
-            return source_root.join("cache");
+fn cache_for_exe(exe: &Path, manifest: &Path) -> PathBuf {
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    // A portable copy may also have a directory named "target" in its path.
+    // Only the actual Cargo output directories share the development cache.
+    let target = manifest.join("target");
+    for profile in ["debug", "release"] {
+        let output = target.join(profile);
+        if dir == output || dir == output.join("deps") {
+            return manifest.parent().unwrap_or(manifest).join("cache");
         }
     }
-
-    exe_dir.join("cache")
+    dir.join("cache")
 }
 
 pub fn config_path() -> PathBuf {
@@ -76,8 +77,27 @@ pub fn load_config() -> AppConfig {
 
 pub fn save_config(config: &AppConfig) -> std::io::Result<()> {
     ensure_cache_dir()?;
-    let text = serde_json::to_string_pretty(config).map_err(std::io::Error::other)?;
-    std::fs::write(config_path(), text)
+    let bytes = serde_json::to_vec_pretty(config).map_err(std::io::Error::other)?;
+    write_atomic(&config_path(), &bytes)
+}
+
+/// Concurrent readers see either complete version, even during a background scan.
+/// Keep the temporary file on the same volume, inside the portable data directory.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.persist(path).map_err(|err| err.error)?;
+    Ok(())
+}
+
+/// Convert verbatim paths from Windows canonicalize, including network shares.
+pub fn regular_path(path: &str) -> String {
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+    }
 }
 
 /// Normalize a Windows path for stable identity and JSON output.
@@ -94,9 +114,7 @@ pub fn normalize_path(path: &Path) -> String {
     if cfg!(windows) {
         // Canonicalize letter case where possible (Windows paths are case-insensitive).
         if let Ok(canon) = std::fs::canonicalize(&cleaned) {
-            let c = canon.to_string_lossy().replace('\\', "/");
-            // Windows canonicalize yields \\?\C:\... prefix; strip it.
-            return c.strip_prefix("//?/").unwrap_or(&c).to_string();
+            return regular_path(&canon.to_string_lossy()).replace('\\', "/");
         }
     }
     s
@@ -111,4 +129,51 @@ pub fn stable_id(normalized_path: &str) -> String {
         h = h.wrapping_mul(0x100000001b3);
     }
     format!("{:016x}", h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_cargo_outputs_share_the_source_cache() {
+        let manifest = Path::new("src-tauri");
+        for location in ["target/debug", "target/debug/deps", "target/release"] {
+            let exe = manifest.join(location).join("pulseboard.exe");
+            assert_eq!(cache_for_exe(&exe, manifest), Path::new("cache"));
+        }
+        for dir in [
+            "target/apps",
+            "src-tauri/target/release/bundle",
+            "copy/target/debug",
+        ] {
+            let dir = Path::new(dir);
+            let exe = dir.join("pulseboard.exe");
+            assert_eq!(cache_for_exe(&exe, manifest), dir.join("cache"));
+        }
+    }
+
+    #[test]
+    fn verbatim_unc_paths_stay_absolute() {
+        assert_eq!(
+            regular_path(r"\\?\UNC\server\repo\src"),
+            r"\\server\repo\src"
+        );
+        assert_eq!(regular_path(r"\\?\E:\work"), r"E:\work");
+        assert_eq!(regular_path(r"\\server\repo"), r"\\server\repo");
+    }
+
+    #[test]
+    fn atomic_replacement_cleans_up_after_a_failed_persist() {
+        let dir = tempfile::tempdir_in(ensure_cache_dir().unwrap()).unwrap();
+        let path = dir.path().join("data.json");
+        write_atomic(&path, b"[1, 2, 3]").unwrap();
+        write_atomic(&path, b"[]").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"[]");
+        let blocked = dir.path().join("directory");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(write_atomic(&blocked, b"test").is_err());
+        assert!(blocked.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 }

@@ -1,5 +1,6 @@
 use crate::core::model::{DiscoveredProject, IgnoreConfig};
-use std::collections::{BTreeMap, HashSet};
+use crate::core::paths::regular_path;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -69,7 +70,7 @@ pub(crate) fn is_noise_dir(name: &str) -> bool {
 }
 
 /// Canonical absolute path without the Windows `\\?\` verbatim prefix.
-fn canonical_path(path: &Path) -> PathBuf {
+pub(crate) fn canonical_path(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -79,13 +80,7 @@ fn canonical_path(path: &Path) -> PathBuf {
     };
     let cleaned: PathBuf = abs.components().collect();
     let canon = std::fs::canonicalize(&cleaned).unwrap_or(cleaned);
-    let text = canon.to_string_lossy();
-    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    if let Some(rest) = text.strip_prefix(r"\\UNC\") {
-        PathBuf::from(format!(r"\\{}", rest))
-    } else {
-        PathBuf::from(text)
-    }
+    PathBuf::from(regular_path(&canon.to_string_lossy()))
 }
 
 /// Case-insensitive, slash-normalized key for dedup and deterministic sorting.
@@ -104,8 +99,7 @@ fn normalized_key(path: &Path) -> String {
             .join(path)
     };
     let cleaned: PathBuf = abs.components().collect();
-    let text = cleaned.to_string_lossy();
-    key(Path::new(text.strip_prefix(r"\\?\").unwrap_or(&text)))
+    key(Path::new(&regular_path(&cleaned.to_string_lossy())))
 }
 
 fn is_at_or_inside(path_key: &str, ancestor_key: &str) -> bool {
@@ -120,8 +114,68 @@ fn is_at_or_inside(path_key: &str, ancestor_key: &str) -> bool {
     path_key.starts_with(&prefix)
 }
 
+/// Compile name and path exclusions once for discovery and source inspection.
+/// Grouping paths by parent avoids constructing a full path for every source file.
+#[derive(Default)]
+pub(crate) struct ScanFilter {
+    names: HashSet<String>,
+    paths: HashSet<String>,
+    by_parent: HashMap<String, HashSet<String>>,
+}
+
+impl ScanFilter {
+    pub(crate) fn new(ignores: &IgnoreConfig) -> Self {
+        let mut filter = Self::default();
+        filter.names.extend(
+            ignores
+                .names
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_lowercase()),
+        );
+        for value in ignores.paths.iter().filter(|s| !s.trim().is_empty()) {
+            let path = Path::new(value);
+            filter.exclude(normalized_key(path));
+            filter.exclude(key(&canonical_path(path)));
+        }
+        filter
+    }
+
+    pub(crate) fn exclude_cache(&mut self, dir: &Path) {
+        if !dir.as_os_str().is_empty() {
+            self.exclude(key(dir));
+        }
+    }
+
+    fn exclude(&mut self, value: String) {
+        if let Some((parent, name)) = value.rsplit_once('/') {
+            self.by_parent
+                .entry(parent.trim_end_matches('/').to_owned())
+                .or_default()
+                .insert(name.to_owned());
+        }
+        self.paths.insert(value);
+    }
+
+    pub(crate) fn in_dir(&self, dir: &Path) -> impl Fn(&str) -> bool + '_ {
+        let local = if self.by_parent.is_empty() {
+            None
+        } else {
+            self.by_parent.get(key(dir).trim_end_matches('/'))
+        };
+        move |lower| self.names.contains(lower) || local.is_some_and(|set| set.contains(lower))
+    }
+
+    pub(crate) fn excludes(&self, path: &Path) -> bool {
+        path.file_name()
+            .is_some_and(|name| self.names.contains(&name.to_string_lossy().to_lowercase()))
+            || (!self.paths.is_empty() && self.paths.contains(&key(path)))
+    }
+}
+
 /// Inspect a single directory's entries only; never reads file contents.
-fn detect_markers(dir: &Path) -> Vec<String> {
+fn detect_markers(dir: &Path, filter: &ScanFilter) -> Vec<String> {
+    let skip = filter.in_dir(dir);
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => return Vec::new(),
@@ -131,6 +185,9 @@ fn detect_markers(dir: &Path) -> Vec<String> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let lower = name.to_lowercase();
+        if skip(&lower) {
+            continue;
+        }
         let marker = if let Some(canonical) = README_MARKERS
             .iter()
             .find(|m| m.eq_ignore_ascii_case(&lower))
@@ -159,30 +216,10 @@ fn detect_markers(dir: &Path) -> Vec<String> {
 /// The outermost project wins, results are deduplicated by canonical path and
 /// sorted deterministically.
 pub fn discover_projects(roots: &[String], ignores: &IgnoreConfig) -> Vec<DiscoveredProject> {
-    // Precompute both normalized and canonical keys once per ignored path.
-    // WalkDir roots are already canonicalized, so canonicalizing a path only
-    // changes its case (already lowercased by `key`) for non-symlink entries;
-    // the normalized-key check therefore suffices with zero per-directory
-    // syscalls in the common case. Only ignore paths whose canonical form
-    // differs (e.g. `..`, symlinks, 8.3 short names) need a canonical fallback.
-    let mut ignored_normalized: HashSet<String> = HashSet::new();
-    let mut ignored_canonical: HashSet<String> = HashSet::new();
-    for p in ignores.paths.iter().filter(|p| !p.trim().is_empty()) {
-        let path = Path::new(p);
-        ignored_normalized.insert(normalized_key(path));
-        ignored_canonical.insert(key(&canonical_path(path)));
-    }
-    let ignored_canonical_only: HashSet<String> = ignored_canonical
-        .difference(&ignored_normalized)
-        .cloned()
-        .collect();
-    let ignored_names: HashSet<String> = ignores
-        .names
-        .iter()
-        .filter(|n| !n.trim().is_empty())
-        .map(|n| n.to_lowercase())
-        .collect();
+    discover_filtered(roots, &ScanFilter::new(ignores))
+}
 
+pub(crate) fn discover_filtered(roots: &[String], filter: &ScanFilter) -> Vec<DiscoveredProject> {
     // Process ancestors before descendants so nested roots are skipped cleanly.
     let mut root_dirs: Vec<PathBuf> = roots
         .iter()
@@ -208,19 +245,11 @@ pub fn discover_projects(roots: &[String], ignores: &IgnoreConfig) -> Vec<Discov
 
     for root in root_dirs {
         let root_key = key(&root);
-        if ignored_canonical.contains(&root_key) || ignored_normalized.contains(&root_key) {
+        if filter.excludes(&root) || filter.paths.iter().any(|p| is_at_or_inside(&root_key, p)) {
             continue;
         }
-        if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
-            if ignored_names.contains(&name.to_lowercase()) {
-                continue;
-            }
-        }
         // Skip a root that lies inside an already discovered project subtree.
-        if project_keys
-            .iter()
-            .any(|pk| is_at_or_inside(&root_key, pk))
-        {
+        if project_keys.iter().any(|pk| is_at_or_inside(&root_key, pk)) {
             continue;
         }
 
@@ -239,19 +268,13 @@ pub fn discover_projects(roots: &[String], ignores: &IgnoreConfig) -> Vec<Discov
                     Some(name) => name,
                     None => continue,
                 };
-                let dir_key = key(dir);
-                if is_noise_dir(name)
-                    || ignored_names.contains(&name.to_lowercase())
-                    || ignored_normalized.contains(&dir_key)
-                    || (!ignored_canonical_only.is_empty()
-                        && ignored_canonical_only.contains(&key(&canonical_path(dir))))
-                {
+                if is_noise_dir(name) || filter.excludes(dir) {
                     it.skip_current_dir();
                     continue;
                 }
             }
 
-            let markers = detect_markers(dir);
+            let markers = detect_markers(dir, filter);
             if markers.is_empty() {
                 continue;
             }
@@ -337,11 +360,18 @@ mod tests {
         let paths = sorted_paths(&projects);
         assert_eq!(
             paths,
-            vec![s(&git_proj), s(&readme_proj), s(&csproj_proj), s(&cargo_proj)]
+            vec![
+                s(&git_proj),
+                s(&readme_proj),
+                s(&csproj_proj),
+                s(&cargo_proj)
+            ]
         );
 
-        let by_path: std::collections::HashMap<_, _> =
-            projects.iter().map(|p| (s(&p.path), p.markers.clone())).collect();
+        let by_path: std::collections::HashMap<_, _> = projects
+            .iter()
+            .map(|p| (s(&p.path), p.markers.clone()))
+            .collect();
         assert_eq!(by_path[&s(&git_proj)], vec![".git"]);
         assert_eq!(by_path[&s(&readme_proj)], vec!["README.md"]);
         assert_eq!(by_path[&s(&cargo_proj)], vec!["Cargo.toml"]);
@@ -402,6 +432,27 @@ mod tests {
         let projects = discover_projects(&[s(base)], &ignores);
         assert_eq!(projects.len(), 1);
         assert_eq!(s(&projects[0].path), s(&keep));
+    }
+
+    #[test]
+    fn ignored_markers_do_not_hide_nested_projects() {
+        let tmp = temp_root();
+        let base = tmp.path();
+        let marker = make_file(base, "README.md");
+        let inner = make_dir(base, "src/inner");
+        make_file(&inner, "Cargo.toml");
+        let ignore = IgnoreConfig {
+            paths: vec![s(&marker)],
+            names: vec![],
+        };
+        let projects = discover_projects(&[s(base)], &ignore);
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].path, inner);
+        let ignore = IgnoreConfig {
+            paths: vec![s(&base.join("src"))],
+            names: vec![],
+        };
+        assert!(discover_projects(&[s(&inner)], &ignore).is_empty());
     }
 
     #[test]

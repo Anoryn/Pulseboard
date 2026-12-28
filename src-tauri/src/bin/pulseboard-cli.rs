@@ -1,14 +1,17 @@
-use pulseboard_core::core::discovery::discover_projects;
 use pulseboard_core::core::model::IgnoreConfig;
 use pulseboard_core::core::paths::{
     cache_dir, config_path, load_config, normalize_path, save_config, system_drive_warning,
 };
-use pulseboard_core::core::scanner::{scan_projects, scan_with_config};
+use pulseboard_core::core::scanner::scan_with_config;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().map(|s| s.as_str()).unwrap_or("scan");
-    let rest = if args.is_empty() { &args[..] } else { &args[1..] };
+    let rest = if args.is_empty() {
+        &args[..]
+    } else {
+        &args[1..]
+    };
 
     let result = match command {
         "scan" => cmd_scan(rest),
@@ -83,31 +86,22 @@ fn has_flag(rest: &[String], flag: &str) -> bool {
 fn cmd_scan(rest: &[String]) -> Result<(), String> {
     let mut config = load_config();
     let cli_roots = values(rest, "--root");
-    let mut ignore = config.ignore.clone();
-    ignore.paths.extend(values(rest, "--ignore-path"));
-    ignore.names.extend(values(rest, "--ignore-name"));
+    config.ignore.paths.extend(values(rest, "--ignore-path"));
+    config.ignore.names.extend(values(rest, "--ignore-name"));
 
-    let incremental = !has_flag(rest, "--full");
-    let pretty = has_flag(rest, "--pretty");
-    let save_roots = has_flag(rest, "--save-roots");
-
-    if save_roots && !cli_roots.is_empty() {
-        config.roots = cli_roots
-            .iter()
-            .map(|r| normalize_path(std::path::Path::new(r)))
-            .collect();
-        config.ignore = ignore.clone();
-        save_config(&config).map_err(|e| e.to_string())?;
+    if !cli_roots.is_empty() {
+        config.roots = cli_roots;
+        if has_flag(rest, "--save-roots") {
+            config.roots = config
+                .roots
+                .iter()
+                .map(|r| normalize_path(std::path::Path::new(r)))
+                .collect();
+            save_config(&config).map_err(|e| e.to_string())?;
+        }
     }
-
-    let result = if cli_roots.is_empty() {
-        config.ignore = ignore;
-        scan_with_config(&config, incremental)
-    } else {
-        let discovered = discover_projects(&cli_roots, &ignore);
-        scan_projects(&discovered, incremental)
-    };
-
+    let result = scan_with_config(&config, !has_flag(rest, "--full"));
+    let pretty = has_flag(rest, "--pretty");
     let json = if pretty {
         serde_json::to_string_pretty(&result)
     } else {
@@ -118,7 +112,7 @@ fn cmd_scan(rest: &[String]) -> Result<(), String> {
     for w in &result.warnings {
         eprintln!("{}", w);
     }
-    if result.projects.is_empty() {
+    if result.root_count == 0 {
         eprintln!("提示：尚未配置项目根目录。使用 `pulseboard-cli roots add <dir>` 或 `pulseboard-cli scan --root <dir>`。");
     }
     Ok(())
@@ -166,9 +160,7 @@ fn cmd_ignore(rest: &[String]) -> Result<(), String> {
             return Ok(());
         }
         "add-path" | "remove-path" => {
-            let target = rest
-                .get(1)
-                .ok_or_else(|| format!("{} 需要路径参数", sub))?;
+            let target = rest.get(1).ok_or_else(|| format!("{} 需要路径参数", sub))?;
             let norm = normalize_path(std::path::Path::new(target));
             let IgnoreConfig { paths, .. } = &mut config.ignore;
             if sub == "add-path" {
@@ -183,9 +175,7 @@ fn cmd_ignore(rest: &[String]) -> Result<(), String> {
             }
         }
         "add-name" | "remove-name" => {
-            let name = rest
-                .get(1)
-                .ok_or_else(|| format!("{} 需要名称参数", sub))?;
+            let name = rest.get(1).ok_or_else(|| format!("{} 需要名称参数", sub))?;
             let IgnoreConfig { names, .. } = &mut config.ignore;
             if sub == "add-name" {
                 if !names.contains(name) {

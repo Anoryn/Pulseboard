@@ -8,12 +8,12 @@
 
 use crate::core::model::{CommitItem, GitInfo};
 use std::io::Read;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
@@ -73,7 +73,6 @@ struct StatusInfo {
     behind: usize,
     dirty_files: usize,
     stash_count: usize,
-    has_stash_header: bool,
 }
 
 /// Parses `status --porcelain=v2 --branch --show-stash -uall` output.
@@ -85,7 +84,6 @@ fn parse_status(text: &str) -> StatusInfo {
         behind: 0,
         dirty_files: 0,
         stash_count: 0,
-        has_stash_header: false,
     };
 
     for line in text.lines() {
@@ -133,7 +131,6 @@ fn parse_status(text: &str) -> StatusInfo {
                     }
                 }
                 "stash" => {
-                    out.has_stash_header = true;
                     out.stash_count = value.parse::<usize>().unwrap_or(0);
                 }
                 _ => {}
@@ -161,10 +158,6 @@ fn parse_last_commit(text: &str) -> (Option<i64>, Option<String>) {
     (time, message)
 }
 
-fn count_nonempty_lines(text: &str) -> usize {
-    text.lines().filter(|l| !l.trim().is_empty()).count()
-}
-
 /// Collects Git metadata for `project_path` without ever writing to its repo.
 ///
 /// Normally uses only 2 subprocesses: `status` (with `--show-stash`) covers
@@ -174,7 +167,13 @@ fn count_nonempty_lines(text: &str) -> usize {
 pub fn collect_git(project_path: &Path) -> GitInfo {
     let status_text = match run_git(
         project_path,
-        &["status", "--porcelain=v2", "--branch", "--show-stash", "-uall"],
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--show-stash",
+            "-uall",
+        ],
     ) {
         Some(text) => text,
         None => {
@@ -197,13 +196,8 @@ pub fn collect_git(project_path: &Path) -> GitInfo {
         ..Default::default()
     };
 
-    // `# stash` requires git >= 2.7 with `--show-stash`; fall back if absent.
-    if !status.has_stash_header {
-        if let Some(out) = run_git(project_path, &["stash", "list", "--format=%H"]) {
-            info.stash_count = count_nonempty_lines(&out);
-        }
-    }
-
+    // Git omits the stash header for an empty stash. If --show-stash was
+    // unsupported, status itself would have failed.
     // If porcelain v2 gave no branch name (e.g. unborn `(initial)`), resolve it.
     if info.branch.is_none() && info.head_hash.is_none() {
         if let Some(out) = run_git(project_path, &["symbolic-ref", "--short", "HEAD"]) {
@@ -227,9 +221,9 @@ pub fn collect_git(project_path: &Path) -> GitInfo {
             ],
         ) {
             Some(out) => {
-                let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
-                info.commits_30d = lines.len();
-                if let Some(first) = lines.first() {
+                let mut lines = out.lines().filter(|l| !l.trim().is_empty());
+                if let Some(first) = lines.next() {
+                    info.commits_30d = 1 + lines.count();
                     let (time, message) = parse_last_commit(first);
                     info.last_commit_time = time;
                     info.last_commit_message = message;
@@ -306,7 +300,14 @@ pub fn recent_commits(project_path: &Path, limit: usize) -> Vec<CommitItem> {
 
     let out = match run_git(
         project_path,
-        &["log", "-n", &limit_str, "--no-show-signature", format, "HEAD"],
+        &[
+            "log",
+            "-n",
+            &limit_str,
+            "--no-show-signature",
+            format,
+            "HEAD",
+        ],
     ) {
         Some(out) => out,
         // Fallback for git versions lacking `--no-show-signature`.
@@ -336,7 +337,10 @@ mod tests {
             .tempdir_in(cache)
             .expect("temp fixture");
         run_fixture_git(dir.path(), &["init", "-q", "-b", "main"]);
-        run_fixture_git(dir.path(), &["config", "--local", "user.name", "Pulseboard Test"]);
+        run_fixture_git(
+            dir.path(),
+            &["config", "--local", "user.name", "Pulseboard Test"],
+        );
         run_fixture_git(
             dir.path(),
             &["config", "--local", "user.email", "test@pulseboard.local"],
@@ -433,11 +437,10 @@ mod tests {
         assert_eq!(info.ahead, 0);
         assert_eq!(info.behind, 0);
         assert_eq!(info.commits_30d, 1);
-        assert!(
-            info.head_hash
-                .as_deref()
-                .is_some_and(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        );
+        assert!(info
+            .head_hash
+            .as_deref()
+            .is_some_and(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit())));
     }
 
     #[test]
@@ -456,7 +459,10 @@ mod tests {
         let info = collect_git(dir.path());
         assert_eq!((info.ahead, info.behind), (0, 0));
 
-        run_fixture_git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "second"]);
+        run_fixture_git(
+            dir.path(),
+            &["commit", "-q", "--allow-empty", "-m", "second"],
+        );
         let info = collect_git(dir.path());
         assert_eq!((info.ahead, info.behind), (1, 0));
         assert_eq!(info.commits_30d, 2);
@@ -531,7 +537,10 @@ mod tests {
         }
 
         assert_eq!(before_bytes, fs::read(&index).unwrap());
-        assert_eq!(before_mtime, fs::metadata(&index).unwrap().modified().unwrap());
+        assert_eq!(
+            before_mtime,
+            fs::metadata(&index).unwrap().modified().unwrap()
+        );
     }
 
     fn commit_at(path: &Path, message: &str, timestamp: i64) {

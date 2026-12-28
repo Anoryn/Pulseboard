@@ -24,7 +24,7 @@ function BaseIcon({ size = 16, children, ...rest }: IconProps) {
 export function PulseMark({ size = 34 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 40 40" fill="none" aria-hidden="true">
-      <rect x="1" y="1" width="38" height="38" rx="11" fill="url(#pulseGrad)" />
+      <rect x="1" y="1" width="38" height="38" rx="11" fill="var(--primary)" />
       <path
         d="M7 21h5.2l2.6-6.8 4.1 12.6 3-8.2 2 2.4H33"
         stroke="#ffffff"
@@ -33,12 +33,6 @@ export function PulseMark({ size = 34 }: { size?: number }) {
         strokeLinejoin="round"
       />
       <circle cx="32.5" cy="20.8" r="1.6" fill="#ffffff" />
-      <defs>
-        <linearGradient id="pulseGrad" x1="0" y1="0" x2="40" y2="40" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#6366f1" />
-          <stop offset="1" stopColor="#4f46e5" />
-        </linearGradient>
-      </defs>
     </svg>
   );
 }
@@ -235,3 +229,34 @@ export const IconStop = (p: IconProps) => (
     <rect x="6" y="6" width="12" height="12" rx="2" />
   </BaseIcon>
 );
+
+// A lightweight local illustration for the first-run view.
+export function FolderArt() {
+  return (
+    <svg className="folder-art" viewBox="0 0 260 164" fill="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="folder-front" x1="127" y1="77" x2="138" y2="140" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#37a797" />
+          <stop offset="1" stopColor="#137c71" />
+        </linearGradient>
+        <pattern id="folder-dots" width="13" height="13" patternUnits="userSpaceOnUse">
+          <circle cx="2" cy="2" r="1" fill="#bddbd5" />
+        </pattern>
+      </defs>
+      <rect x="3" y="7" width="254" height="144" rx="72" fill="url(#folder-dots)" />
+      <ellipse cx="130" cy="140" rx="86" ry="6" fill="#e2eeec" />
+      <path d="M59 57q0-9 9-9h35l13 13h69q9 0 9 9v58q0 10-10 10H69q-10 0-10-10Z" fill="#195953" />
+      <g transform="rotate(-10 121 71)">
+        <rect x="75" y="29" width="90" height="89" rx="7" fill="#d9efe9" stroke="#78b9ab" />
+        <path d="m89 48-6 6 6 6m11-12 6 6-6 6m-3-15-5 18" stroke="#237b6f" strokeWidth="2.5" strokeLinecap="round" />
+      </g>
+      <g transform="rotate(8 148 76)">
+        <rect x="113" y="25" width="68" height="85" rx="7" fill="#fff" stroke="#a7c5c0" />
+        <path d="M125 41h20m-20 10h42m-42 9h32" stroke="#9ccbc0" strokeWidth="4" strokeLinecap="round" />
+      </g>
+      <path d="M68 87q1-9 10-9h116q10 0 8 10l-8 41q-2 10-11 10H69q-10 0-9-10Z" fill="url(#folder-front)" />
+      <path d="M106 109h12l5-12 7 23 6-15 4 4h15" stroke="#fff" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M213 49h12m-6-6v12M40 86h10m-5-5v10" stroke="#53998f" strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  );
+}

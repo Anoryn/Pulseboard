@@ -118,12 +118,26 @@ impl Database {
             .iter()
             .map(|(id, assessment)| (id.as_str(), assessment))
             .collect();
-        let scanned_at = projects
-            .iter()
-            .map(|p| p.scanned_at)
-            .max()
-            .unwrap_or_else(now_secs);
+        let fallback = default_assessment();
+        self.save_rows(projects.iter().map(|project| {
+            let assessment = by_id.get(project.id.as_str()).copied().unwrap_or(&fallback);
+            (project, assessment)
+        }))
+    }
 
+    pub fn save_dashboard(&self, projects: &[DashboardProject]) -> Result<(), DbError> {
+        self.save_rows(
+            projects
+                .iter()
+                .map(|item| (&item.project, &item.assessment)),
+        )
+    }
+
+    fn save_rows<'a>(
+        &self,
+        rows: impl Iterator<Item = (&'a ProjectInfo, &'a ProjectAssessment)>,
+    ) -> Result<(), DbError> {
+        let mut scanned_at = None;
         // `&self` API: caller owns the Database and does not share the connection across threads.
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM projects", [])?;
@@ -133,13 +147,10 @@ impl Database {
                     (id, name, path, status, score, data_json, assessment_json, scanned_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
-            for project in projects {
-                let assessment = by_id
-                    .get(project.id.as_str())
-                    .map(|a| (*a).clone())
-                    .unwrap_or_else(default_assessment);
+            for (project, assessment) in rows {
+                scanned_at = scanned_at.max(Some(project.scanned_at));
                 let data_json = encode_json(project)?;
-                let assessment_json = encode_json(&assessment)?;
+                let assessment_json = encode_json(assessment)?;
                 stmt.execute(rusqlite::params![
                     project.id,
                     project.name,
@@ -155,7 +166,7 @@ impl Database {
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('last_scan_at', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            rusqlite::params![scanned_at.to_string()],
+            rusqlite::params![scanned_at.unwrap_or_else(now_secs).to_string()],
         )?;
         tx.commit()?;
         Ok(())
@@ -167,10 +178,7 @@ impl Database {
             .conn
             .prepare("SELECT data_json, assessment_json FROM projects ORDER BY score DESC")?;
         let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-            ))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut result = Vec::new();
         for row in rows {
@@ -188,11 +196,44 @@ impl Database {
                 assessment,
             });
         }
-        result.sort_by_key(|d| std::cmp::Reverse(d.assessment.score));
         Ok(result)
     }
 
+    /// Project details are indexed by id. A single insight needs no other snapshots or notes.
+    pub fn load_project(&self, id: &str) -> Result<Option<DashboardProject>, DbError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT data_json, assessment_json FROM projects WHERE id = ?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(project, assessment)| {
+            Some(DashboardProject {
+                project: decode_json(&project)?,
+                assessment: decode_json(&assessment)?,
+            })
+        }))
+    }
+
+    pub fn load_note(&self, id: &str) -> Result<Option<String>, DbError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT content FROM notes WHERE project_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn save_note(&self, project_id: &str, content: &str) -> Result<(), DbError> {
+        if content.is_empty() {
+            self.conn
+                .execute("DELETE FROM notes WHERE project_id = ?1", [project_id])?;
+            return Ok(());
+        }
         self.conn.execute(
             "INSERT INTO notes (project_id, content, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(project_id) DO UPDATE SET
@@ -204,14 +245,13 @@ impl Database {
     }
 
     pub fn load_notes(&self) -> Result<HashMap<String, String>, DbError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT project_id, content FROM notes")?;
+        let mut stmt = self.conn.prepare("SELECT project_id, content FROM notes")?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut notes = HashMap::new();
-        for (id, content) in rows.flatten() {
+        for row in rows {
+            let (id, content) = row?;
             notes.insert(id, content);
         }
         Ok(notes)
@@ -377,7 +417,10 @@ mod tests {
             &[
                 ("id-1".into(), a1.clone()),
                 ("id-2".into(), a2.clone()),
-                ("unused-id".into(), sample_assessment(ProjectStatus::Stalled, 999, "unused")),
+                (
+                    "unused-id".into(),
+                    sample_assessment(ProjectStatus::Stalled, 999, "unused"),
+                ),
             ],
         )
         .unwrap();
@@ -392,6 +435,28 @@ mod tests {
         assert_eq!(loaded[0].project.todos.len(), 1);
         assert_eq!(loaded[0].project.structure.file_count, 42);
         assert_eq!(conn.last_scan_at().unwrap(), Some(1_700_000_200));
+    }
+
+    #[test]
+    fn dashboard_keeps_complete_todos_and_reads_only_the_selected_project() {
+        let db = TempDb::new("dashboard");
+        let conn = Database::open(&db.path).unwrap();
+        let mut project = sample_project("sample", "dashboard", 1_700_000_000);
+        project.todos.resize(300, project.todos[0].clone());
+        project.todo_count = project.todos.len();
+        let item = DashboardProject {
+            project,
+            assessment: sample_assessment(ProjectStatus::Attention, 1095, "任务待处理"),
+        };
+        conn.save_dashboard(std::slice::from_ref(&item)).unwrap();
+        conn.save_note("sample", "备注").unwrap();
+        assert_json_eq(&conn.load_project("sample").unwrap().unwrap(), &item);
+        assert_eq!(conn.load_note("sample").unwrap().as_deref(), Some("备注"));
+        assert!(conn.load_note("missing").unwrap().is_none());
+        assert!(conn.load_project("missing").unwrap().is_none());
+        conn.save_dashboard(&[]).unwrap();
+        assert!(conn.load_project("sample").unwrap().is_none());
+        assert!(conn.load_note("sample").unwrap().is_some());
     }
 
     #[test]
@@ -429,6 +494,23 @@ mod tests {
     }
 
     #[test]
+    fn clearing_a_note_deletes_only_that_row_across_restarts() {
+        let db = TempDb::new("clear-note");
+        {
+            let conn = Database::open(&db.path).unwrap();
+            conn.save_note("keep", "保留备注").unwrap();
+            conn.save_note("clear", "即将删除").unwrap();
+            conn.save_note("clear", "").unwrap();
+            conn.save_note("clear", "").unwrap();
+        }
+        let conn = Database::open(&db.path).unwrap();
+        assert_eq!(conn.load_note("clear").unwrap(), None);
+        let notes = conn.load_notes().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes["keep"], "保留备注");
+    }
+
+    #[test]
     fn save_snapshot_does_not_delete_notes() {
         let db = TempDb::new("keep-notes");
         let conn = Database::open(&db.path).unwrap();
@@ -460,8 +542,14 @@ mod tests {
                     (id, name, path, status, score, data_json, assessment_json, scanned_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 rusqlite::params![
-                    "bad-data", "bad", "D:/work/bad", "active", 500_i32,
-                    "{not valid json", "{}", 1_700_000_501_i64
+                    "bad-data",
+                    "bad",
+                    "D:/work/bad",
+                    "active",
+                    500_i32,
+                    "{not valid json",
+                    "{}",
+                    1_700_000_501_i64
                 ],
             )
             .unwrap();
@@ -471,8 +559,14 @@ mod tests {
                     (id, name, path, status, score, data_json, assessment_json, scanned_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 rusqlite::params![
-                    "bad-assessment", "bad2", "D:/work/bad2", "active", 400_i32,
-                    encode_json(&p).unwrap(), "{\"score\": \"oops\"}", 1_700_000_502_i64
+                    "bad-assessment",
+                    "bad2",
+                    "D:/work/bad2",
+                    "active",
+                    400_i32,
+                    encode_json(&p).unwrap(),
+                    "{\"score\": \"oops\"}",
+                    1_700_000_502_i64
                 ],
             )
             .unwrap();

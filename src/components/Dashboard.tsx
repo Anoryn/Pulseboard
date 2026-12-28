@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   DashboardData,
   DashboardProject,
@@ -7,6 +7,7 @@ import type {
 } from '../lib/api';
 import {
   formatDuration,
+  formatExactTime,
   formatInterval,
   formatNumber,
   formatRelativeTime,
@@ -20,7 +21,9 @@ import {
   IconList,
   IconRefresh,
   IconSearch,
-  IconSpark,
+  IconFolderOpen,
+  IconBox,
+  FolderArt,
   IconX,
 } from '../lib/icons';
 import { STATUS_META } from '../lib/status';
@@ -32,6 +35,7 @@ import { ScanProgress } from './ScanProgress';
 type StatusFilter = ProjectStatus | 'all';
 type SortKey = 'priority' | 'modified' | 'todos' | 'dirty';
 type ViewMode = 'card' | 'list';
+const PAGE_SIZE = 60;
 
 interface DashboardProps {
   data: DashboardData;
@@ -40,6 +44,7 @@ interface DashboardProps {
   autoRefresh: boolean;
   onToggleAutoRefresh: () => void;
   onRefresh: () => void;
+  onAddRoot: () => Promise<void>;
   onNavigate: (key: NavKey) => void;
   onOpenProject: (item: DashboardProject) => void;
   onReveal: (path: string) => void;
@@ -52,6 +57,7 @@ export function Dashboard({
   autoRefresh,
   onToggleAutoRefresh,
   onRefresh,
+  onAddRoot,
   onNavigate,
   onOpenProject,
   onReveal,
@@ -60,6 +66,22 @@ export function Dashboard({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [sortBy, setSortBy] = useState<SortKey>('priority');
   const [view, setView] = useState<ViewMode>('card');
+  const [picking, setPicking] = useState(false);
+  const [limit, setLimit] = useState(PAGE_SIZE);
+  const keyword = useDeferredValue(query.trim().toLowerCase());
+  const search = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    function focusSearch(event: KeyboardEvent) {
+      if (event.isComposing || event.altKey || document.querySelector('[role="dialog"]')) return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' && search.current) {
+        event.preventDefault();
+        search.current.focus();
+        search.current.select();
+      }
+    }
+    window.addEventListener('keydown', focusSearch);
+    return () => window.removeEventListener('keydown', focusSearch);
+  }, []);
 
   const counts = useMemo(() => {
     const result: Record<ProjectStatus, number> = { attention: 0, active: 0, stalled: 0 };
@@ -91,38 +113,43 @@ export function Dashboard({
   }, [data.projects]);
 
   const visibleProjects = useMemo(() => {
-    const keyword = query.trim().toLowerCase();
+    if (!keyword && statusFilter === 'all' && sortBy === 'priority') return data.projects;
     const filtered = data.projects.filter(({ project, assessment }) => {
       if (statusFilter !== 'all' && assessment.status !== statusFilter) return false;
       if (!keyword) return true;
       return (searchIndex.get(project.id) ?? '').includes(keyword);
     });
 
-    if (sortBy === 'priority') return filtered;
-    const sorted = [...filtered];
     switch (sortBy) {
       case 'modified':
-        sorted.sort((a, b) => (b.project.last_modified ?? 0) - (a.project.last_modified ?? 0));
+        filtered.sort((a, b) => (b.project.last_modified ?? 0) - (a.project.last_modified ?? 0));
         break;
       case 'todos':
-        sorted.sort((a, b) => b.project.todo_count - a.project.todo_count);
+        filtered.sort((a, b) => b.project.todo_count - a.project.todo_count);
         break;
       case 'dirty':
-        sorted.sort((a, b) => b.project.git.dirty_files - a.project.git.dirty_files);
+        filtered.sort((a, b) => b.project.git.dirty_files - a.project.git.dirty_files);
         break;
     }
-    return sorted;
-  }, [data.projects, searchIndex, query, statusFilter, sortBy]);
+    return filtered;
+  }, [data.projects, searchIndex, keyword, statusFilter, sortBy]);
+
+  const shown = useMemo(() => visibleProjects.slice(0, limit), [visibleProjects, limit]);
 
   const hasFilters = query.trim() !== '' || statusFilter !== 'all';
   const clearFilters = useCallback(() => {
     setQuery('');
+    setLimit(PAGE_SIZE);
     setStatusFilter('all');
   }, []);
   const handleStatusFilter = useCallback((key: StatusFilter) => {
+    setLimit(PAGE_SIZE);
     setStatusFilter((prev) => (prev === key && key !== 'all' ? 'all' : key));
   }, []);
-  const handleQueryChange = useCallback((value: string) => setQuery(value), []);
+  const handleQueryChange = useCallback((value: string) => {
+    setQuery(value);
+    setLimit(PAGE_SIZE);
+  }, []);
   const handleSortChange = useCallback((value: SortKey) => setSortBy(value), []);
   const handleViewChange = useCallback((value: ViewMode) => setView(value), []);
 
@@ -143,17 +170,17 @@ export function Dashboard({
     }> = [
       {
         key: 'all',
-        label: '项目总数',
+        label: '全部项目',
         value: projectCount,
-        hint: '已自动发现的项目',
-        icon: IconSpark,
+        hint: '显示所有项目',
+        icon: IconBox,
         className: 'metric-tile--total',
       },
       {
         key: 'attention',
         label: STATUS_META.attention.label,
         value: counts.attention,
-        hint: '存在待处理风险',
+        hint: '查看有待处理事项的项目',
         icon: IconAlert,
         className: 'metric-tile--attention',
       },
@@ -161,7 +188,7 @@ export function Dashboard({
         key: 'active',
         label: STATUS_META.active.label,
         value: counts.active,
-        hint: '近期有提交或改动',
+        hint: '查看近期有提交或改动的项目',
         icon: IconCheck,
         className: 'metric-tile--active',
       },
@@ -178,39 +205,42 @@ export function Dashboard({
     if (rootsEmpty) {
       return (
         <div className="empty-guide">
-          <div className="empty-guide__icon">
-            <IconClock size={26} />
+          <FolderArt />
+          <h2>从一个项目目录开始</h2>
+          <p>选择存放代码的文件夹，Pulseboard 会自动发现项目，<br />汇总 Git 改动、待办标记和最近活动。</p>
+          <div className="empty-guide__actions">
+            <button type="button" className="btn btn--primary" disabled={picking} onClick={async () => {
+              setPicking(true);
+              try { await onAddRoot(); } finally { setPicking(false); }
+            }}>
+              <IconFolderOpen size={17} /> {picking ? '正在选择…' : '选择项目目录'}
+            </button>
+            <button type="button" className="btn btn--secondary" onClick={() => onNavigate('roots')}>
+              手动输入路径 <IconArrowRight size={15} />
+            </button>
           </div>
-          <h2>还没有配置项目根目录</h2>
-          <p>添加一个或多个项目根目录开始自动采集，Pulseboard 会自动识别项目、Git 状态与待办标记。</p>
-          <button type="button" className="btn btn--primary" onClick={() => onNavigate('roots')}>
-            前往根目录设置 <IconArrowRight size={15} />
-          </button>
+          <small>只读扫描，项目文件保留在原处</small>
         </div>
       );
     }
 
     return (
       <>
-        <div className="metric-grid">
+        <div className="metric-grid" role="group" aria-label="按项目状态筛选">
           {metricCards.map(({ key, label, value, hint, icon: Icon, className }) => (
             <button
               key={key}
               type="button"
               className={`metric-tile ${className} ${
-                statusFilter === key && key !== 'all' ? 'metric-tile--selected' : ''
+                statusFilter === key ? 'metric-tile--selected' : ''
               }`}
               onClick={() => handleStatusFilter(key)}
-              title={`点击筛选「${label}」`}
+              title={hint}
+              aria-pressed={statusFilter === key}
             >
-              <div className="metric-tile__top">
-                <span className="metric-tile__label">{label}</span>
-                <span className="metric-tile__icon">
-                  <Icon size={16} />
-                </span>
-              </div>
-              <div className="metric-tile__value num">{formatNumber(value)}</div>
-              <div className="metric-tile__hint">{hint}</div>
+              <span className="metric-tile__icon"><Icon size={18} /></span>
+              <span className="metric-tile__label">{label}</span>
+              <span className="metric-tile__value num">{formatNumber(value)}</span>
             </button>
           ))}
         </div>
@@ -220,41 +250,25 @@ export function Dashboard({
             <IconSearch size={15} />
             <input
               type="text"
+              ref={search}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape' && !event.nativeEvent.isComposing) handleQueryChange('');
+              }}
               value={query}
               onChange={(event) => handleQueryChange(event.target.value)}
-              placeholder="搜索项目名称、路径、语言或技术栈…"
+              placeholder="搜索项目、路径、语言或技术栈"
               aria-label="搜索项目"
             />
             {query ? (
               <button type="button" className="icon-btn icon-btn--tiny" onClick={() => handleQueryChange('')} title="清除搜索">
                 <IconX size={13} />
               </button>
-            ) : null}
+            ) : <kbd>Ctrl K</kbd>}
           </div>
 
-          <div className="toolbar__filters" role="group" aria-label="状态筛选">
-            <button
-              type="button"
-              className={`filter-pill ${statusFilter === 'all' ? 'filter-pill--active' : ''}`}
-              onClick={() => handleStatusFilter('all')}
-            >
-              全部 <span className="num">{projectCount}</span>
-            </button>
-            {(['attention', 'active', 'stalled'] as const).map((status) => (
-              <button
-                key={status}
-                type="button"
-                className={`filter-pill filter-pill--${status} ${
-                  statusFilter === status ? 'filter-pill--active' : ''
-                }`}
-                onClick={() => handleStatusFilter(status)}
-              >
-                <span className="filter-pill__dot" />
-                {STATUS_META[status].label} <span className="num">{counts[status]}</span>
-              </button>
-            ))}
-          </div>
-
+          <span className="toolbar__count num" role="status">
+            {hasFilters ? '匹配 ' : '共 '}{formatNumber(visibleProjects.length)} 个项目
+          </span>
           <div className="toolbar__right">
             <label className="select-wrap">
               <span className="sr-only">排序方式</span>
@@ -314,7 +328,7 @@ export function Dashboard({
           </div>
         ) : view === 'card' ? (
           <div className="project-grid">
-            {visibleProjects.map((item) => (
+            {shown.map((item) => (
               <ProjectCard
                 key={item.project.id}
                 item={item}
@@ -326,16 +340,24 @@ export function Dashboard({
           </div>
         ) : (
           <ProjectList
-            items={visibleProjects}
+            items={shown}
             rules={rules}
             onOpen={onOpenProject}
             onReveal={onReveal}
           />
         )}
+        {shown.length < visibleProjects.length && (
+          <button className="btn btn--secondary show-more" type="button" onClick={() => setLimit((n) => n + PAGE_SIZE)}>
+            查看更多 · 还有 {formatNumber(visibleProjects.length - shown.length)} 个项目
+          </button>
+        )}
       </>
     );
   }, [
     rootsEmpty,
+    onAddRoot,
+    picking,
+    shown,
     counts,
     visibleProjects,
     statusFilter,
@@ -360,23 +382,21 @@ export function Dashboard({
     <div className="page">
       <header className="page-header">
         <div className="page-header__text">
-          <h1 className="page-title">项目仪表盘</h1>
-          <p className="page-subtitle">
-            自动采集本地项目状态，无需手工录入 · 只读扫描，不修改你的项目文件
-          </p>
+          <h1 className="page-title">项目总览</h1>
+          {!rootsEmpty && (scanning ? (
+            <ScanProgress progress={progress} />
+          ) : (
+            <div className="scan-meta" title={formatExactTime(data.last_scan_at)}>
+              <IconClock size={14} />
+              {data.last_scan_at ? (
+                <span>{data.incremental ? '增量' : '全量'}扫描 · {formatRelativeTime(data.last_scan_at)}</span>
+              ) : <span>尚未扫描</span>}
+              {data.scan_duration_ms > 0 && <span>· {formatDuration(data.scan_duration_ms)}</span>}
+              <span>· {data.config.roots.length} 个根目录</span>
+            </div>
+          ))}
         </div>
-        <div className="page-header__controls">
-          <div className="scan-meta" title={data.last_scan_at ? `上次扫描：${formatRelativeTime(data.last_scan_at)}` : '尚未扫描'}>
-            <span>
-              上次扫描 <strong className="num">{formatRelativeTime(data.last_scan_at)}</strong>
-            </span>
-            <span className="scan-meta__sep">·</span>
-            <span>
-              耗时 <strong className="num">{formatDuration(data.scan_duration_ms)}</strong>
-            </span>
-            <span className="scan-meta__sep">·</span>
-            <span>{data.incremental ? '增量' : '全量'}</span>
-          </div>
+        {!rootsEmpty && <div className="page-header__controls">
           <button
             type="button"
             role="switch"
@@ -392,14 +412,12 @@ export function Dashboard({
               自动刷新 <small className="num">{formatInterval(data.config.refresh_interval_sec)}</small>
             </span>
           </button>
-          <button type="button" className="btn btn--primary" onClick={onRefresh} disabled={scanning}>
+          <button type="button" className="btn btn--primary refresh-btn" onClick={onRefresh} disabled={scanning}>
             <IconRefresh size={15} className={scanning ? 'spin' : undefined} />
             {scanning ? '扫描中…' : '刷新'}
           </button>
-        </div>
+        </div>}
       </header>
-
-      <ScanProgress scanning={scanning} progress={progress} />
 
       {content}
     </div>

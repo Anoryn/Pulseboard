@@ -11,7 +11,7 @@ pub struct TodoItem {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct GitInfo {
     pub is_repo: bool,
     pub branch: Option<String>,
@@ -171,11 +171,11 @@ pub struct ScanProgress {
 
 /// On-demand local llama.cpp settings. Disabled by default so normal
 /// startup incurs zero AI overhead.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AiConfig {
     pub enabled: bool,
-    /// None = auto-discover `llama-server.exe`.
+    /// None = auto-discover `llama-server.exe` or the unified `llama.exe`.
     pub llama_exe: Option<String>,
     pub models_dir: String,
     /// Absolute path or path relative to `models_dir`.

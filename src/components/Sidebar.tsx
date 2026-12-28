@@ -1,4 +1,4 @@
-import { IconCpu, IconFolder, IconGrid, IconSliders, IconWarning, PulseMark } from '../lib/icons';
+import { IconCpu, IconFolder, IconFolderOpen, IconGrid, IconSliders, IconWarning, PulseMark } from '../lib/icons';
 
 export type NavKey = 'overview' | 'roots' | 'rules' | 'ai';
 
@@ -6,6 +6,7 @@ interface SidebarProps {
   active: NavKey;
   onNavigate: (key: NavKey) => void;
   cacheDir: string;
+  onReveal: (path: string) => void;
   warnings: string[];
 }
 
@@ -16,19 +17,18 @@ const NAV_ITEMS: Array<{ key: NavKey; label: string; icon: typeof IconGrid }> = 
   { key: 'ai', label: '本地 AI', icon: IconCpu },
 ];
 
-export function Sidebar({ active, onNavigate, cacheDir, warnings }: SidebarProps) {
+export function Sidebar({ active, onNavigate, cacheDir, onReveal, warnings }: SidebarProps) {
   return (
     <aside className="sidebar">
       <div className="sidebar__brand">
-        <PulseMark size={36} />
+        <PulseMark size={35} />
         <div className="sidebar__brand-text">
           <div className="sidebar__brand-name">Pulseboard</div>
-          <div className="sidebar__brand-sub">本地优先 · 零录入</div>
         </div>
       </div>
 
       <nav className="sidebar__nav" aria-label="主导航">
-        <div className="sidebar__nav-label">工作台</div>
+        <div className="sidebar__nav-label">工作区</div>
         {NAV_ITEMS.map(({ key, label, icon: Icon }) => (
           <button
             key={key}
@@ -52,17 +52,15 @@ export function Sidebar({ active, onNavigate, cacheDir, warnings }: SidebarProps
             title={warnings.join('\n')}
           >
             <IconWarning size={15} />
-            <span>检测到存储位置警告，点此查看</span>
+            <span>查看扫描与存储提醒</span>
           </button>
         ) : null}
-        <div className="sidebar__cache">
-          <div className="sidebar__cache-label">便携数据目录</div>
-          <div className="sidebar__cache-path" title={cacheDir || '—'}>
-            {cacheDir || '—'}
-          </div>
-          <div className="sidebar__cache-hint">随程序目录拷走即可迁移</div>
-        </div>
-        <div className="sidebar__version">M2 · 只读采集</div>
+        <div className="sidebar__version"><span /> 本地只读扫描</div>
+        <button className="sidebar__cache" type="button" title={cacheDir} onClick={() => onReveal(cacheDir)}>
+          <IconFolderOpen size={16} />
+          <span className="sidebar__cache-label">数据目录</span>
+          <span className="sidebar__cache-path">{cacheDir}</span>
+        </button>
       </div>
     </aside>
   );

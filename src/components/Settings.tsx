@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { AppConfig, DashboardData } from '../lib/api';
+import { pickProjectFolder, type AppConfig, type DashboardData } from '../lib/api';
 import { normalizeInputPath } from '../lib/format';
 import {
   IconAlert,
@@ -14,7 +14,7 @@ import {
 interface SettingsProps {
   data: DashboardData;
   warnings: string[];
-  onSaveConfig: (config: AppConfig, notice: string) => Promise<void>;
+  onSaveConfig: (config: AppConfig, notice: string, rescan?: boolean) => Promise<void>;
   onReveal: (path: string) => void;
 }
 
@@ -26,11 +26,8 @@ function isWindowsAbsolutePath(path: string): boolean {
 
 export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsProps) {
   const { config } = data;
-  const configSignature = JSON.stringify(config);
 
-  const [roots, setRoots] = useState<string[]>(config.roots);
-  const [names, setNames] = useState<string[]>(config.ignore.names);
-  const [paths, setPaths] = useState<string[]>(config.ignore.paths);
+  const { roots, ignore: { names, paths } } = config;
   const [interval, setInterval] = useState<string>(String(config.refresh_interval_sec));
 
   const [rootInput, setRootInput] = useState('');
@@ -40,22 +37,31 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setRoots(config.roots);
-    setNames(config.ignore.names);
-    setPaths(config.ignore.paths);
     setInterval(String(config.refresh_interval_sec));
-    // 仅在后端配置实际变化时同步草稿，避免后台扫描覆盖未保存输入
-  }, [configSignature]);
+  }, [config.refresh_interval_sec]);
 
-  const persist = async (next: AppConfig, notice: string): Promise<boolean> => {
+  const persist = async (next: AppConfig, notice: string, rescan = true): Promise<boolean> => {
     setBusy(true);
     setError(null);
     try {
-      await onSaveConfig(next, notice);
+      await onSaveConfig(next, notice, rescan);
       return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存配置失败');
       return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const browse = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const folder = await pickProjectFolder();
+      if (folder) setRootInput(folder);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '无法选择目录');
     } finally {
       setBusy(false);
     }
@@ -67,13 +73,13 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
       setError('请输入有效的 Windows 根目录绝对路径，例如 D:\\Projects');
       return;
     }
-    if (roots.some((item) => item.toLowerCase() === cleaned.toLowerCase())) {
+    if (roots.some((item) => normalizeInputPath(item).toLowerCase() === cleaned.toLowerCase())) {
       setError('该根目录已存在，请勿重复添加');
       return;
     }
     const ok = await persist(
       { ...config, roots: [...roots, cleaned] },
-      '根目录已添加并保存，可立即重新扫描',
+      '根目录已添加并保存',
     );
     if (ok) setRootInput('');
   };
@@ -81,7 +87,7 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
   const removeRoot = async (target: string) => {
     await persist(
       { ...config, roots: roots.filter((item) => item !== target) },
-      '根目录已移除并保存，可立即重新扫描',
+      '根目录已移除并保存',
     );
   };
 
@@ -97,7 +103,7 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
     }
     const ok = await persist(
       { ...config, ignore: { ...config.ignore, names: [...names, cleaned] } },
-      '忽略名称已保存，可立即重新扫描',
+      '忽略名称已保存',
     );
     if (ok) setNameInput('');
   };
@@ -115,13 +121,13 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
       setError('请输入要忽略的 Windows 绝对路径，例如 D:\\Projects\\Temp');
       return;
     }
-    if (paths.some((item) => item.toLowerCase() === cleaned.toLowerCase())) {
+    if (paths.some((item) => normalizeInputPath(item).toLowerCase() === cleaned.toLowerCase())) {
       setError('该忽略路径已存在');
       return;
     }
     const ok = await persist(
       { ...config, ignore: { ...config.ignore, paths: [...paths, cleaned] } },
-      '忽略路径已保存，可立即重新扫描',
+      '忽略路径已保存',
     );
     if (ok) setPathInput('');
   };
@@ -139,7 +145,7 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
       setError('刷新间隔需为 10 ~ 86400 之间的整数秒');
       return;
     }
-    await persist({ ...config, refresh_interval_sec: parsed }, '刷新间隔已保存，可立即重新扫描');
+    await persist({ ...config, refresh_interval_sec: parsed }, '刷新间隔已保存', false);
   };
 
   return (
@@ -155,7 +161,7 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
         <div className="settings-warning">
           <IconWarning size={17} />
           <div>
-            <strong>存储位置提醒</strong>
+            <strong>扫描与存储提醒</strong>
             {warnings.map((warning, index) => (
               <p key={`${warning}-${index}`}>{warning}</p>
             ))}
@@ -174,7 +180,7 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
           <div>
             <h2 className="settings-card__title">项目根目录</h2>
             <p className="settings-card__desc">
-              递归发现根目录下的项目；嵌套项目仅保留最外层，扫描过程对目录严格只读。
+              添加后自动扫描子目录，嵌套项目只显示最外层。
             </p>
           </div>
           <span className="settings-card__count num">{roots.length} 个目录</span>
@@ -188,12 +194,15 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
               value={rootInput}
               onChange={(event) => setRootInput(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === 'Enter') void addRoot();
+                if (event.key === 'Enter' && !busy && !event.nativeEvent.isComposing) void addRoot();
               }}
               placeholder="输入 Windows 路径，例如 D:\Projects"
               aria-label="添加项目根目录"
             />
           </div>
+          <button type="button" className="btn btn--secondary" onClick={() => void browse()} disabled={busy}>
+            <IconFolderOpen size={15} /> 浏览
+          </button>
           <button type="button" className="btn btn--primary" onClick={() => void addRoot()} disabled={busy}>
             <IconPlus size={15} /> 添加
           </button>
@@ -239,7 +248,7 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
           <div>
             <h2 className="settings-card__title">忽略规则</h2>
             <p className="settings-card__desc">
-              按名称或绝对路径跳过无需纳管的项目与目录，例如沙盒、归档或临时目录。
+              按名称或绝对路径跳过项目、目录和文件。Git 未提交数按整个仓库统计。
             </p>
           </div>
         </div>
@@ -258,7 +267,7 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
                 value={nameInput}
                 onChange={(event) => setNameInput(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === 'Enter') void addIgnoreName();
+                  if (event.key === 'Enter' && !busy && !event.nativeEvent.isComposing) void addIgnoreName();
                 }}
                 placeholder="例如 sandbox"
               />
@@ -306,7 +315,7 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
                 value={pathInput}
                 onChange={(event) => setPathInput(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === 'Enter') void addIgnorePath();
+                  if (event.key === 'Enter' && !busy && !event.nativeEvent.isComposing) void addIgnorePath();
                 }}
                 placeholder="例如 D:\Projects\Temp"
               />
@@ -360,7 +369,7 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
               value={interval}
               onChange={(event) => setInterval(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === 'Enter') void saveInterval();
+                if (event.key === 'Enter' && !busy && !event.nativeEvent.isComposing) void saveInterval();
               }}
               aria-label="刷新间隔秒数"
             />
@@ -382,7 +391,7 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
             保存间隔
           </button>
         </div>
-        <p className="settings-footnote">保存后可在总览页点击「刷新」立即按新配置扫描。</p>
+        <p className="settings-footnote">保存后按新间隔自动刷新，也可以在总览页手动刷新。</p>
       </section>
     </div>
   );

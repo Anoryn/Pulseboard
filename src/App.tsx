@@ -4,6 +4,7 @@ import {
   getDashboard,
   onScanProgress,
   openTodo,
+  pickProjectFolder,
   revealInExplorer,
   saveNote,
   scanProjects,
@@ -17,7 +18,7 @@ import {
   type RuleConfig,
   type ScanProgress,
 } from './lib/api';
-import { IconAlert, IconArrowRight, IconCheck, IconRefresh, PulseMark } from './lib/icons';
+import { IconAlert, IconCheck, IconRefresh, PulseMark } from './lib/icons';
 import { Dashboard } from './components/Dashboard';
 import { Sidebar, type NavKey } from './components/Sidebar';
 import { WarningBanner } from './components/WarningBanner';
@@ -45,7 +46,6 @@ type ToastKind = 'success' | 'error';
 interface ToastState {
   message: string;
   kind: ToastKind;
-  action?: { label: string; onClick: () => void };
 }
 
 function errorMessage(error: unknown): string {
@@ -61,17 +61,19 @@ export default function App() {
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [activeNav, setActiveNav] = useState<NavKey>('overview');
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [dismissedWarnings, setDismissedWarnings] = useState('');
   const [toast, setToast] = useState<ToastState | null>(null);
 
+  const opener = useRef<HTMLElement | null>(null);
   const scanningRef = useRef(false);
+  const rescanRef = useRef(false);
   const savedVersionRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback(
-    (message: string, kind: ToastKind = 'success', action?: ToastState['action']) => {
+    (message: string, kind: ToastKind = 'success') => {
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-      setToast({ message, kind, action });
+      setToast({ message, kind });
       toastTimerRef.current = window.setTimeout(() => setToast(null), 6000);
     },
     [],
@@ -86,6 +88,7 @@ export default function App() {
     try {
       const version = savedVersionRef.current;
       const next = await scanProjects(full);
+      if (rescanRef.current) return;
       setData((prev) => {
         // 扫描期间若保存了配置/规则/备注，勿用扫描启动时读取的旧配置覆盖
         if (prev && savedVersionRef.current !== version) {
@@ -97,8 +100,13 @@ export default function App() {
       setError(errorMessage(err));
     } finally {
       scanningRef.current = false;
-      setScanning(false);
-      setProgress(null);
+      if (rescanRef.current) {
+        rescanRef.current = false;
+        void runScan(false);
+      } else {
+        setScanning(false);
+        setProgress(null);
+      }
     }
   }, []);
 
@@ -122,12 +130,12 @@ export default function App() {
         if (cancelled) return;
         setData(snapshot);
         setError(null);
+        if (snapshot.config.roots.length > 0) void runScan(false);
       } catch (err) {
         if (!cancelled) setError(errorMessage(err));
       } finally {
         if (!cancelled) setLoading(false);
       }
-      if (!cancelled) await runScan(false);
     })();
     return () => {
       cancelled = true;
@@ -155,11 +163,11 @@ export default function App() {
   }, []);
 
   const intervalSec = data?.config.refresh_interval_sec ?? 300;
-  const hasData = data !== null;
+  const hasRoots = Boolean(data?.config.roots.length);
 
   // 按配置间隔执行定时增量刷新
   useEffect(() => {
-    if (!autoRefresh || !hasData || intervalSec <= 0) return;
+    if (!autoRefresh || !hasRoots || intervalSec <= 0) return;
     const timer = window.setInterval(
       () => {
         void runScan(false);
@@ -167,7 +175,7 @@ export default function App() {
       Math.max(10, intervalSec) * 1000,
     );
     return () => window.clearInterval(timer);
-  }, [autoRefresh, hasData, intervalSec, runScan]);
+  }, [autoRefresh, hasRoots, intervalSec, runScan]);
 
   useEffect(
     () => () => {
@@ -176,14 +184,21 @@ export default function App() {
     [],
   );
 
+  // Coalesce changes made during a scan. A refresh timer never queues extra work.
+  const refreshAfterSave = useCallback(() => {
+    if (scanningRef.current) rescanRef.current = true;
+    else void runScan(false);
+  }, [runScan]);
+
   const handleSaveConfig = useCallback(
-    async (config: AppConfig, notice: string) => {
+    async (config: AppConfig, notice: string, rescan = true) => {
       const saved = await updateConfig(config);
       savedVersionRef.current += 1;
       setData((prev) => (prev ? { ...prev, config: saved, rules: saved.rules } : prev));
-      showToast(notice, 'success', { label: '立即扫描', onClick: () => void runScan(false) });
+      showToast(notice);
+      if (rescan) refreshAfterSave();
     },
-    [runScan, showToast],
+    [refreshAfterSave, showToast],
   );
 
   const handleSaveRules = useCallback(
@@ -193,12 +208,10 @@ export default function App() {
       setData((prev) =>
         prev ? { ...prev, rules: saved, config: { ...prev.config, rules: saved } } : prev,
       );
-      showToast('规则已保存，可立即刷新重新评估项目', 'success', {
-        label: '立即扫描',
-        onClick: () => void runScan(false),
-      });
+      showToast('规则已保存');
+      if (hasRoots) refreshAfterSave();
     },
-    [runScan, showToast],
+    [hasRoots, refreshAfterSave, showToast],
   );
 
   const handleSaveAiConfig = useCallback(async (ai: AiConfig) => {
@@ -232,10 +245,14 @@ export default function App() {
   );
 
   const handleOpenProject = useCallback((item: DashboardProject) => {
+    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setSelectedId(item.project.id);
   }, []);
 
-  const handleCloseDrawer = useCallback(() => setSelectedId(null), []);
+  const handleCloseDrawer = useCallback(() => {
+    setSelectedId(null);
+    requestAnimationFrame(() => opener.current?.focus({ preventScroll: true }));
+  }, []);
   const handleToggleAutoRefresh = useCallback(() => setAutoRefresh((prev) => !prev), []);
   const handleRefresh = useCallback(() => {
     void runScan(false);
@@ -246,8 +263,23 @@ export default function App() {
     },
     [runReveal],
   );
-  const handleDismissBanner = useCallback(() => setBannerDismissed(true), []);
-  const handleNavigateAi = useCallback(() => setActiveNav('ai'), []);
+  const handleNavigateAi = useCallback(() => {
+    setSelectedId(null);
+    setActiveNav('ai');
+  }, []);
+  const addFirstRoot = useCallback(async () => {
+    if (!data || data.config.roots.length) return;
+    try {
+      const folder = await pickProjectFolder();
+      if (folder) await handleSaveConfig({ ...data.config, roots: [folder] }, '已添加项目根目录');
+    } catch (err) {
+      showToast(errorMessage(err), 'error');
+    }
+  }, [data, handleSaveConfig, showToast]);
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [activeNav]);
 
   // 项目被移除时清理选中态，避免重新出现后抽屉自动弹出
   useEffect(() => {
@@ -257,8 +289,13 @@ export default function App() {
   }, [data, selectedId]);
 
   const warnings = data?.warnings ?? EMPTY_WARNINGS;
+  const warningKey = JSON.stringify(warnings);
+  const handleDismissBanner = useCallback(() => setDismissedWarnings(warningKey), [warningKey]);
+  useEffect(() => {
+    if (!warnings.length) setDismissedWarnings('');
+  }, [warnings.length]);
   const selectedProject =
-    data?.projects.find((item) => item.project.id === selectedId) ?? null;
+    selectedId ? data?.projects.find((item) => item.project.id === selectedId) ?? null : null;
 
   if (loading) {
     return (
@@ -286,6 +323,7 @@ export default function App() {
               .then((snapshot) => {
                 setData(snapshot);
                 setError(null);
+                if (snapshot.config.roots.length) void runScan(false);
               })
               .catch((err) => setError(errorMessage(err)))
               .finally(() => setLoading(false));
@@ -299,59 +337,64 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <MemoSidebar
-        active={activeNav}
-        onNavigate={setActiveNav}
-        cacheDir={data.cache_dir}
-        warnings={warnings}
-      />
+      <div inert={!!selectedProject}>
+        <MemoSidebar
+          active={activeNav}
+          onNavigate={setActiveNav}
+          cacheDir={data.cache_dir}
+          onReveal={handleReveal}
+          warnings={warnings}
+        />
 
-      <main className="main-area">
-        {warnings.length > 0 && !bannerDismissed ? (
-          <MemoWarningBanner warnings={warnings} onDismiss={handleDismissBanner} />
-        ) : null}
+        <main className="main-area">
+          {warnings.length > 0 && warningKey !== dismissedWarnings ? (
+            <MemoWarningBanner warnings={warnings} onDismiss={handleDismissBanner} />
+          ) : null}
 
-        {error ? (
-          <div className="inline-error inline-error--page" role="alert">
-            <IconAlert size={16} />
-            <span>扫描失败：{error}</span>
-            <button type="button" className="btn btn--secondary btn--sm" onClick={handleRefresh}>
-              重试
-            </button>
-          </div>
-        ) : null}
+          {error ? (
+            <div className="inline-error inline-error--page" role="alert">
+              <IconAlert size={16} />
+              <span>扫描失败：{error}</span>
+              <button type="button" className="btn btn--secondary btn--sm" onClick={handleRefresh}>
+                重试
+              </button>
+            </div>
+          ) : null}
 
-        <Suspense fallback={<div className="spinner" />}>
-          {activeNav === 'overview' ? (
-            <MemoDashboard
-              data={data}
-              scanning={scanning}
-              progress={progress}
-              autoRefresh={autoRefresh}
-              onToggleAutoRefresh={handleToggleAutoRefresh}
-              onRefresh={handleRefresh}
-              onNavigate={setActiveNav}
-              onOpenProject={handleOpenProject}
-              onReveal={handleReveal}
-            />
-          ) : activeNav === 'roots' ? (
-            <Settings
-              data={data}
-              warnings={warnings}
-              onSaveConfig={handleSaveConfig}
-              onReveal={handleReveal}
-            />
-          ) : activeNav === 'rules' ? (
-            <RulesSettings rules={data.rules} onSaveRules={handleSaveRules} />
-          ) : (
-            <AiSettings onSaveAiConfig={handleSaveAiConfig} onToast={showToast} />
-          )}
-        </Suspense>
-      </main>
+          <Suspense fallback={<div className="spinner" />}>
+            {activeNav === 'overview' ? (
+              <MemoDashboard
+                data={data}
+                scanning={scanning}
+                progress={progress}
+                autoRefresh={autoRefresh}
+                onToggleAutoRefresh={handleToggleAutoRefresh}
+                onRefresh={handleRefresh}
+                onNavigate={setActiveNav}
+                onAddRoot={addFirstRoot}
+                onOpenProject={handleOpenProject}
+                onReveal={handleReveal}
+              />
+            ) : activeNav === 'roots' ? (
+              <Settings
+                data={data}
+                warnings={warnings}
+                onSaveConfig={handleSaveConfig}
+                onReveal={handleReveal}
+              />
+            ) : activeNav === 'rules' ? (
+              <RulesSettings rules={data.rules} onSaveRules={handleSaveRules} />
+            ) : (
+              <AiSettings config={data.config.ai} onSaveAiConfig={handleSaveAiConfig} onToast={showToast} />
+            )}
+          </Suspense>
+        </main>
+      </div>
 
-      <Suspense fallback={null}>
+      {selectedProject && <Suspense fallback={null}>
         <DetailDrawer
-          key={selectedId ?? 'closed'}
+          key={selectedProject.project.id}
+          aiEnabled={data.config.ai.enabled}
           item={selectedProject}
           rules={data.rules}
           note={selectedId ? (data.config.notes[selectedId] ?? '') : ''}
@@ -362,17 +405,12 @@ export default function App() {
           onNavigateAi={handleNavigateAi}
           onToast={showToast}
         />
-      </Suspense>
+      </Suspense>}
 
       {toast ? (
         <div className={`toast toast--${toast.kind}`} role="status">
           {toast.kind === 'success' ? <IconCheck size={15} /> : <IconAlert size={15} />}
           <span>{toast.message}</span>
-          {toast.action ? (
-            <button type="button" className="toast__action" onClick={toast.action.onClick}>
-              {toast.action.label} <IconArrowRight size={13} />
-            </button>
-          ) : null}
         </div>
       ) : null}
     </div>

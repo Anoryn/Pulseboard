@@ -1,18 +1,22 @@
 //! Read-only static inspection of a project directory.
 //!
-//! A single `walkdir` pass collects file statistics, TODO-style comments, and
+//! A parallel directory pass collects file statistics, TODO-style comments, and
 //! structural signals. Source files are only ever read as bytes; no package
 //! manager or build tool is invoked.
 
-use crate::core::model::{StructureInfo, TodoItem};
+use crate::core::discovery::{canonical_path, is_noise_dir, ScanFilter};
+use crate::core::model::{ProjectInfo, StructureInfo, TodoItem};
+use crate::core::paths::cache_dir;
+use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
-use walkdir::{DirEntry, WalkDir};
 
 const MAX_TODOS: usize = 300;
 const MAX_TODO_FILE_BYTES: u64 = 512 * 1024;
@@ -35,10 +39,56 @@ const LOCK_FILES: &[&str] = &[
 
 /// Extensions eligible for TODO extraction.
 const TEXT_EXTENSIONS: &[&str] = &[
-    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "c", "cc", "cpp",
-    "h", "hpp", "cs", "rb", "php", "swift", "vue", "svelte", "html", "css", "scss", "less",
-    "sql", "sh", "ps1", "bat", "md", "txt", "yml", "yaml", "json", "toml", "ini", "xml",
-    "dockerfile", "gradle", "lua", "zig", "dart", "ex", "exs", "erl", "hs", "clj", "r", "m",
+    "rs",
+    "ts",
+    "tsx",
+    "js",
+    "jsx",
+    "mjs",
+    "cjs",
+    "py",
+    "go",
+    "java",
+    "kt",
+    "c",
+    "cc",
+    "cpp",
+    "h",
+    "hpp",
+    "cs",
+    "rb",
+    "php",
+    "swift",
+    "vue",
+    "svelte",
+    "html",
+    "css",
+    "scss",
+    "less",
+    "sql",
+    "sh",
+    "ps1",
+    "bat",
+    "md",
+    "txt",
+    "yml",
+    "yaml",
+    "json",
+    "toml",
+    "ini",
+    "xml",
+    "dockerfile",
+    "gradle",
+    "lua",
+    "zig",
+    "dart",
+    "ex",
+    "exs",
+    "erl",
+    "hs",
+    "clj",
+    "r",
+    "m",
     "mm",
 ];
 
@@ -116,60 +166,7 @@ fn relative_slash(path: &Path, root: &Path) -> String {
     rel.to_string_lossy().replace('\\', "/")
 }
 
-fn should_skip_dir(entry: &DirEntry) -> bool {
-    if entry.depth() == 0 || !entry.file_type().is_dir() {
-        return false;
-    }
-    let name = entry.file_name().to_string_lossy();
-    if name.starts_with('.') {
-        return true;
-    }
-    let bytes = name.as_bytes();
-    if bytes.len() > 32 {
-        return false;
-    }
-    let mut buf = [0u8; 32];
-    for (dst, &src) in buf.iter_mut().zip(bytes) {
-        *dst = src.to_ascii_lowercase();
-    }
-    let lower = std::str::from_utf8(&buf[..bytes.len()]).unwrap_or(&name);
-    SKIP_DIRS_LOWER.binary_search(&lower).is_ok()
-}
-
-/// Lowercased, sorted `SKIP_DIRS` (dot-prefixed names are handled above).
-const SKIP_DIRS_LOWER: &[&str] = &[
-    "__pycache__",
-    "appdata",
-    "bin",
-    "build",
-    "cmake-build-debug",
-    "cmake-build-release",
-    "coverage",
-    "deriveddata",
-    "dist",
-    "node_modules",
-    "obj",
-    "out",
-    "pods",
-    "target",
-    "vendor",
-    "venv",
-];
-
-fn mtime_secs(meta: &fs::Metadata) -> Option<i64> {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-}
-
-/// `known_len` is the size from the directory walker, when available for a
-/// regular file; `None` falls back to `fs::metadata` (also follows symlinks).
-fn read_limited(path: &Path, known_len: Option<u64>) -> Option<String> {
-    let len = match known_len {
-        Some(len) => len,
-        None => fs::metadata(path).ok()?.len(),
-    };
+fn read_limited(path: &Path, len: u64) -> Option<String> {
     if len > MAX_MANIFEST_BYTES {
         return None;
     }
@@ -188,11 +185,9 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 /// Byte-level prefilter for `(?i)\b(TODO|FIXME|HACK)\b`.
-/// No non-ASCII code point simple-case-folds onto any ASCII letter in these
-/// keywords, so every regex match must contain an ASCII `todo`/`fixme`/`hack`
-/// substring (ignoring case). False positives are harmless: the regex still
-/// decides exact word boundaries and the matched kind; false negatives are
-/// impossible.
+/// Also handle the Kelvin sign that matches K under Unicode case folding.
+/// Common inputs take the ASCII `todo`/`fixme`/`hack`
+/// path. The regex decides final word boundaries and the matched kind.
 fn has_todo_keyword(bytes: &[u8]) -> bool {
     for (i, &b) in bytes.iter().enumerate() {
         match b.to_ascii_lowercase() {
@@ -210,7 +205,10 @@ fn has_todo_keyword(bytes: &[u8]) -> bool {
             }
             b'h' if bytes
                 .get(i..i + 4)
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"hack")) =>
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"hack"))
+                || bytes
+                    .get(i..i + 6)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("hacK".as_bytes())) =>
             {
                 return true
             }
@@ -319,7 +317,11 @@ fn parse_cargo_toml(text: &str, deps: &mut BTreeSet<String>) -> HashSet<String> 
 fn parse_py_dep_array(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in body.split(',') {
-        let part = raw.trim().trim_start_matches('[').trim_end_matches(']').trim();
+        let part = raw
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim();
         if let Some(name) = clean_py_dep(part) {
             out.push(name);
         }
@@ -466,7 +468,7 @@ fn parse_manifests(files: &HashMap<String, String>) -> ParsedManifests {
 }
 
 fn detect_tech_stack(
-    root: &Path,
+    workflows: bool,
     files: &HashMap<String, String>,
     manifests: &ParsedManifests,
 ) -> Vec<String> {
@@ -529,7 +531,7 @@ fn detect_tech_stack(
     {
         push("Docker");
     }
-    if root.join(".github").join("workflows").is_dir() {
+    if workflows {
         push("GitHub Actions");
     }
     if !py_names.is_empty() {
@@ -554,16 +556,20 @@ fn detect_tech_stack(
 }
 
 /// Collect small root-level manifest files (keyed by lowercase file name).
-fn read_root_files(root: &Path) -> (HashMap<String, String>, bool) {
+fn read_root_files(root: &Path, filter: &ScanFilter) -> (HashMap<String, String>, bool) {
     let mut files = HashMap::new();
     let mut has_readme = false;
+    let skip = filter.in_dir(root);
     let Ok(entries) = fs::read_dir(root) else {
         return (files, false);
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let lower = name.to_ascii_lowercase();
-        if lower.starts_with("readme") && entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+        let lower = name.to_lowercase();
+        if skip(&lower) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        if lower.starts_with("readme") {
             has_readme = true;
         }
         if matches!(
@@ -583,15 +589,8 @@ fn read_root_files(root: &Path) -> (HashMap<String, String>, bool) {
         ) || lower.starts_with("jest.config.")
             || lower.starts_with("vitest.config.")
         {
-            // Reuse the directory entry's size for regular files to avoid a
-            // second metadata syscall; symlinks pass None so fs::metadata
-            // still resolves the target as before.
-            let known_len = entry
-                .metadata()
-                .ok()
-                .filter(|m| !m.file_type().is_symlink())
-                .map(|m| m.len());
-            if let Some(text) = read_limited(&entry.path(), known_len) {
+            let Ok(meta) = entry.metadata() else { continue };
+            if let Some(text) = read_limited(&entry.path(), meta.len()) {
                 files.insert(lower, text);
             }
         }
@@ -599,77 +598,205 @@ fn read_root_files(root: &Path) -> (HashMap<String, String>, bool) {
     (files, has_readme)
 }
 
-/// Perform a strictly read-only static scan of `project_path`.
-pub fn scan_static(project_path: &Path) -> StaticScan {
-    let mut todos: Vec<TodoItem> = Vec::new();
-    let mut last_modified: Option<i64> = None;
-    let mut file_count: usize = 0;
-    let mut total_bytes: u64 = 0;
-    let mut lang_counts: HashMap<&'static str, usize> = HashMap::new();
-    let mut has_tests = false;
+// Entry positions, from the project root down to a source run. These keep
+// the original depth-first order even when siblings are visited in parallel.
+type Position = Vec<usize>;
 
-    let walker = WalkDir::new(project_path)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| !should_skip_dir(e));
+struct SourceRun {
+    position: Position,
+    dir: PathBuf,
+    names: Vec<OsString>,
+}
 
-    for entry in walker.flatten() {
-        let ft = entry.file_type();
-        let name = entry.file_name().to_string_lossy();
-        let lower = name.to_ascii_lowercase();
+#[derive(Default)]
+struct FileIndex {
+    file_count: usize,
+    total_bytes: u64,
+    last_modified: Option<i64>,
+    checksum: u64,
+    has_tests: bool,
+    lang_counts: HashMap<&'static str, usize>,
+    children: Vec<(Position, PathBuf)>,
+    // Store file names relative to their parent once, not a full path per source file.
+    sources: Vec<SourceRun>,
+}
 
-        if ft.is_dir() {
-            if TEST_DIRS.contains(&lower.as_str())
-                || lower.starts_with("jest.config.")
-                || lower.starts_with("vitest.config.")
-            {
-                has_tests = true;
-            }
-            continue;
-        }
-        // Ignore symlinks (follow_links(false)); only regular files are counted.
-        if !ft.is_file() {
-            continue;
-        }
-
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
+impl FileIndex {
+    fn visit(&mut self, mut position: Position, dir: PathBuf, filter: &ScanFilter) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
         };
-        file_count += 1;
-        total_bytes += meta.len();
-        if let Some(mtime) = mtime_secs(&meta) {
-            last_modified = Some(last_modified.map_or(mtime, |cur| cur.max(mtime)));
-        }
+        let skip = filter.in_dir(&dir);
+        let mut signature = DefaultHasher::new();
+        dir.as_os_str().hash(&mut signature);
+        let mut names = Vec::new();
+        position.push(0);
+        for (i, entry) in entries.flatten().enumerate() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let lower = name.to_string_lossy().to_lowercase();
+            if skip(&lower) {
+                continue;
+            }
+            if kind.is_dir() {
+                if !is_noise_dir(&lower) {
+                    self.has_tests |= TEST_DIRS.contains(&lower.as_str());
+                    if !names.is_empty() {
+                        self.sources.push(SourceRun {
+                            position: position.clone(),
+                            dir: dir.clone(),
+                            names: std::mem::take(&mut names),
+                        });
+                    }
+                    *position.last_mut().unwrap() = i;
+                    self.children.push((position.clone(), entry.path()));
+                    *position.last_mut().unwrap() = i + 1;
+                }
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let time = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+            // Include each name and high-resolution mtime. A rename or an edit to a
+            // file older than the newest one must invalidate the previous TODO list.
+            (name.as_os_str(), meta.len(), time).hash(&mut signature);
+            self.file_count += 1;
+            self.total_bytes += meta.len();
+            self.last_modified = self.last_modified.max(time.map(|t| t.as_secs() as i64));
 
-        if lower.contains("test")
-            || lower.contains("spec")
-            || lower == "pytest.ini"
-            || lower.starts_with("jest.config.")
-            || lower.starts_with("vitest.config.")
-        {
-            has_tests = true;
+            self.has_tests |= lower.contains("test")
+                || lower.contains("spec")
+                || lower.starts_with("jest.config.");
+            if let Some(lang) = language_of(ext_of_lower(&lower)) {
+                *self.lang_counts.entry(lang).or_default() += 1;
+            }
+            if meta.len() <= MAX_TODO_FILE_BYTES && is_text_file(&lower) {
+                names.push(name);
+            }
         }
-
-        let ext = ext_of_lower(&lower);
-        if let Some(lang) = language_of(ext) {
-            *lang_counts.entry(lang).or_insert(0) += 1;
-        }
-
-        if todos.len() < MAX_TODOS
-            && meta.len() <= MAX_TODO_FILE_BYTES
-            && is_text_file(&lower)
-        {
-            extract_todos(entry.path(), project_path, &mut todos);
+        self.checksum ^= signature.finish();
+        if !names.is_empty() {
+            self.sources.push(SourceRun {
+                position,
+                dir,
+                names,
+            });
         }
     }
 
+    fn merge(mut self, other: Self) -> Self {
+        self.file_count += other.file_count;
+        self.total_bytes += other.total_bytes;
+        self.last_modified = self.last_modified.max(other.last_modified);
+        self.checksum ^= other.checksum;
+        self.has_tests |= other.has_tests;
+        for (lang, count) in other.lang_counts {
+            *self.lang_counts.entry(lang).or_default() += count;
+        }
+        self.children.extend(other.children);
+        self.sources.extend(other.sources);
+        self
+    }
+
+    // Process a level at a time with the existing Rayon pool. No recursion,
+    // per-file tasks, or open directory handles across levels.
+    fn collect(root: &Path, filter: &ScanFilter) -> Self {
+        let mut index = Self::default();
+        index.visit(Vec::new(), root.to_path_buf(), filter);
+        while !index.children.is_empty() {
+            let level = std::mem::take(&mut index.children)
+                .into_par_iter()
+                .fold(Self::default, |mut batch, (position, dir)| {
+                    batch.visit(position, dir, filter);
+                    batch
+                })
+                .reduce(Self::default, Self::merge);
+            index = index.merge(level);
+        }
+        index
+    }
+
+    fn read_todos(&mut self, root: &Path) -> Vec<TodoItem> {
+        let mut todos = Vec::new();
+        // Bounded batches preserve traversal order and stop reading as soon as
+        // the cap is reached. No source is opened on a cache hit.
+        self.sources
+            .sort_unstable_by(|a, b| a.position.cmp(&b.position));
+        let mut files = self
+            .sources
+            .iter()
+            .flat_map(|run| run.names.iter().map(|name| run.dir.join(name)));
+        while todos.len() < MAX_TODOS {
+            let batch: Vec<_> = files.by_ref().take(64).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let matches: Vec<_> = batch
+                .par_iter()
+                .map(|path| {
+                    let mut items = Vec::new();
+                    extract_todos(path, root, &mut items);
+                    items
+                })
+                .collect();
+            todos.extend(matches.into_iter().flatten().take(MAX_TODOS - todos.len()));
+        }
+        todos
+    }
+}
+
+/// A single metadata pass is shared by full scans and cache validation.
+/// Git is always collected separately, so a commit alone need not re-read sources.
+pub(crate) fn inspect_static(
+    project_path: &Path,
+    filter: &ScanFilter,
+    previous: Option<&ProjectInfo>,
+) -> (StaticScan, String, bool) {
+    let mut index = FileIndex::collect(project_path, filter);
+    let github = project_path.join(".github");
+    let workflow_dir = github.join("workflows");
+    let workflows =
+        !filter.excludes(&github) && !filter.excludes(&workflow_dir) && workflow_dir.is_dir();
+    let fingerprint = format!(
+        "v2|{}|{}|{:016x}|{}",
+        index.file_count, index.total_bytes, index.checksum, workflows
+    );
+    if let Some(old) = previous.filter(|old| old.fingerprint == fingerprint) {
+        return (
+            StaticScan {
+                todos: old.todos.clone(),
+                structure: old.structure.clone(),
+                last_modified: index.last_modified,
+                file_count: index.file_count,
+                total_bytes: index.total_bytes,
+            },
+            fingerprint,
+            true,
+        );
+    }
+    let todos = index.read_todos(project_path);
+    let FileIndex {
+        file_count,
+        total_bytes,
+        last_modified,
+        lang_counts,
+        mut has_tests,
+        ..
+    } = index;
+
     // `read_root_files` detects README case-insensitively (e.g. "ReadMe.MD").
-    let (root_files, has_readme) = read_root_files(project_path);
+    let (root_files, has_readme) = read_root_files(project_path, filter);
     if root_files.contains_key("pytest.ini")
-        || root_files.keys().any(|k| {
-            k.starts_with("jest.config.") || k.starts_with("vitest.config.")
-        })
+        || root_files
+            .keys()
+            .any(|k| k.starts_with("jest.config.") || k.starts_with("vitest.config."))
     {
         has_tests = true;
     }
@@ -683,34 +810,39 @@ pub fn scan_static(project_path: &Path) -> StaticScan {
         .collect();
 
     let manifests = parse_manifests(&root_files);
-    let tech_stack = detect_tech_stack(project_path, &root_files, &manifests);
-    let dependencies: Vec<String> = manifests
-        .deps
-        .into_iter()
-        .take(MAX_DEPENDENCIES)
-        .collect();
+    let tech_stack = detect_tech_stack(workflows, &root_files, &manifests);
+    let dependencies: Vec<String> = manifests.deps.into_iter().take(MAX_DEPENDENCIES).collect();
 
-    StaticScan {
-        todos,
-        structure: StructureInfo {
-            languages,
-            tech_stack,
-            has_readme,
-            has_tests,
-            dependencies,
+    (
+        StaticScan {
+            todos,
+            structure: StructureInfo {
+                languages,
+                tech_stack,
+                has_readme,
+                has_tests,
+                dependencies,
+                file_count,
+            },
+            last_modified,
             file_count,
+            total_bytes,
         },
-        last_modified,
-        file_count,
-        total_bytes,
-    }
+        fingerprint,
+        false,
+    )
+}
+
+pub fn scan_static(project_path: &Path) -> StaticScan {
+    let mut filter = ScanFilter::default();
+    filter.exclude_cache(&canonical_path(&cache_dir()));
+    inspect_static(project_path, &filter, None).0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::paths::ensure_cache_dir;
-    use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
     use tempfile::Builder;
 
@@ -784,7 +916,12 @@ mod tests {
             "[project]\ndependencies = [\n  \"django>=4.2\",\n  \"requests[security]>=2.0\",\n]\n",
             base,
         );
-        write_file(root, "requirements.txt", "# comment\nflask==3.0.0\n\necharts>=5\n", base);
+        write_file(
+            root,
+            "requirements.txt",
+            "# comment\nflask==3.0.0\n\necharts>=5\n",
+            base,
+        );
         write_file(
             root,
             "go.mod",
@@ -852,11 +989,7 @@ mod tests {
                 scan.structure.dependencies
             );
         }
-        assert!(scan
-            .structure
-            .dependencies
-            .windows(2)
-            .all(|w| w[0] <= w[1]));
+        assert!(scan.structure.dependencies.windows(2).all(|w| w[0] <= w[1]));
         assert_eq!(scan.structure.dependencies.len(), 11);
 
         // Timestamps and counters.
@@ -907,7 +1040,7 @@ mod tests {
             ("// no keywords here", false),
             ("中文注释 nothing", false),
             ("// F\u{0130}XME", false), // U+0130 does not simple-fold to 'i'
-            ("// HA\u{212A}", false),   // U+212A does not simple-fold to 'k'
+            ("// HAC\u{212A}", true),
             ("// 中文注释 TODO", true),
         ];
         let re = todo_re();
@@ -929,6 +1062,34 @@ mod tests {
         let dir = fixture();
         write_file(dir.path(), "ReadMe.MD", "# Hi\n", 1_600_000_000);
         assert!(scan_static(dir.path()).structure.has_readme);
+    }
+
+    #[test]
+    fn parallel_scan_keeps_first_300_in_depth_first_order() {
+        let dir = fixture();
+        for sub in ["a/", "b/c/", "d/", "d/e/", "f/g/h/", ""] {
+            for i in 0..60 {
+                write_file(
+                    dir.path(),
+                    &format!("{sub}file{i}.rs"),
+                    "// TODO test",
+                    1_600_000_000,
+                );
+            }
+        }
+        let expected: Vec<_> = walkdir::WalkDir::new(dir.path())
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.file_type().is_file())
+            .take(MAX_TODOS)
+            .map(|entry| relative_slash(entry.path(), dir.path()))
+            .collect();
+        let scan = scan_static(dir.path());
+        assert_eq!(scan.file_count, 360);
+        assert_eq!(
+            scan.todos.into_iter().map(|t| t.file).collect::<Vec<_>>(),
+            expected
+        );
     }
 
     #[test]

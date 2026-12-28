@@ -2,7 +2,7 @@
 #![cfg(feature = "gui")]
 
 use pulseboard_core::core::ai::{
-    ai_status, analyze_project, cleanup_on_exit, ensure_server, stop_server,
+    ai_status, analyze_project, cleanup_on_exit, ensure_server, stop_server, validate_config,
 };
 use pulseboard_core::core::db::Database;
 use pulseboard_core::core::git::recent_commits;
@@ -11,12 +11,14 @@ use pulseboard_core::core::model::{
     RuleConfig, ScanProgress,
 };
 use pulseboard_core::core::paths::{
-    cache_dir, ensure_cache_dir, load_config, normalize_path, save_config, system_drive_warning,
+    cache_dir, ensure_cache_dir, load_config, normalize_path, regular_path, save_config,
+    system_drive_warning,
 };
-use pulseboard_core::core::rules::{assess_all, load_rules, save_rules};
+use pulseboard_core::core::rules::{assess_owned, load_rules, save_rules};
 use pulseboard_core::core::scanner::scan_with_progress;
 use std::path::{Component, Path};
 use tauri::{Emitter, WebviewWindowBuilder, Window};
+use tauri_plugin_dialog::DialogExt;
 
 /// Split a command line into tokens while honoring double quotes, so values like
 /// `"C:\Program Files\Editor\Code.exe" -g` are parsed as program + arguments.
@@ -112,22 +114,28 @@ fn build_dashboard(
     scan_duration_ms: u64,
     incremental: bool,
     assessed: Option<Vec<DashboardProject>>,
+    warnings: Vec<String>,
 ) -> Result<DashboardData, String> {
     let rules = load_rules();
     let mut config = load_config();
+    config.rules = rules.clone();
     // SQLite is authoritative for notes; config.json is a synced mirror.
     config.notes = db.load_notes().map_err(|e| e.to_string())?;
-    let projects = match assessed {
+    let mut projects = match assessed {
         Some(projects) => projects,
         None => {
             let snapshot = db.load_snapshot().map_err(|e| e.to_string())?;
-            let raw_projects: Vec<_> = snapshot.into_iter().map(|d| d.project).collect();
-            assess_all(&raw_projects, &rules, chrono::Utc::now().timestamp())
+            assess_owned(
+                snapshot.into_iter().map(|d| d.project),
+                &rules,
+                chrono::Utc::now().timestamp(),
+            )
         }
     };
-    let mut warnings = Vec::new();
-    if let Some(w) = system_drive_warning() {
-        warnings.push(w);
+    // The drawer shows up to 30 lines. Keep all entries in SQLite and CLI results,
+    // and send only the preview plus the full count over the webview bridge.
+    for item in &mut projects {
+        item.project.todos.truncate(30);
     }
     Ok(DashboardData {
         projects,
@@ -142,37 +150,42 @@ fn build_dashboard(
 }
 
 #[tauri::command]
-fn get_dashboard() -> Result<DashboardData, String> {
-    let db = Database::open_default().map_err(|e| e.to_string())?;
-    let last_scan_at = db.last_scan_at().map_err(|e| e.to_string())?;
-    build_dashboard(&db, last_scan_at, 0, true, None)
+async fn get_dashboard() -> Result<DashboardData, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let db = Database::open_default().map_err(|e| e.to_string())?;
+        let last_scan_at = db.last_scan_at().map_err(|e| e.to_string())?;
+        build_dashboard(
+            &db,
+            last_scan_at,
+            0,
+            true,
+            None,
+            system_drive_warning().into_iter().collect(),
+        )
+    })
+    .await
+    .map_err(|e| format!("读取项目快照失败: {e}"))?
 }
 
 #[tauri::command]
 async fn scan_projects_cmd(window: Window, full: bool) -> Result<DashboardData, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let config = load_config();
-        let rules = load_rules();
         let emit = |p: ScanProgress| {
             let _ = window.emit("scan-progress", p);
         };
         let result = scan_with_progress(&config, !full, emit);
         let now = chrono::Utc::now().timestamp();
-        let assessed = assess_all(&result.projects, &rules, now);
-        let assessment_pairs: Vec<(String, _)> = assessed
-            .iter()
-            .map(|d| (d.project.id.clone(), d.assessment.clone()))
-            .collect();
+        let assessed = assess_owned(result.projects, &load_rules(), now);
         let db = Database::open_default().map_err(|e| e.to_string())?;
-        db.save_snapshot(&result.projects, &assessment_pairs)
-            .map_err(|e| e.to_string())?;
+        db.save_dashboard(&assessed).map_err(|e| e.to_string())?;
         emit(ScanProgress {
             phase: "done".into(),
-            current: result.projects.len(),
-            total: result.projects.len(),
+            current: assessed.len(),
+            total: assessed.len(),
             message: format!(
                 "扫描完成：{} 个项目，耗时 {}ms",
-                result.projects.len(),
+                assessed.len(),
                 result.duration_ms
             ),
         });
@@ -182,6 +195,7 @@ async fn scan_projects_cmd(window: Window, full: bool) -> Result<DashboardData, 
             result.duration_ms,
             result.incremental,
             Some(assessed),
+            result.warnings,
         )
     })
     .await
@@ -193,6 +207,9 @@ fn update_config(config: AppConfig) -> Result<AppConfig, String> {
     // Notes are authoritative in SQLite; never let a stale frontend config wipe them.
     let db = Database::open_default().map_err(|e| e.to_string())?;
     let mut config = config;
+    // Folder and interval edits must not undo a newer AI or rule change.
+    config.ai = load_config().ai;
+    config.rules = load_rules();
     config.notes = db.load_notes().map_err(|e| e.to_string())?;
     save_config(&config).map_err(|e| e.to_string())?;
     Ok(config)
@@ -230,13 +247,29 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_recent_commits(path: String, limit: Option<usize>) -> Result<Vec<CommitItem>, String> {
+async fn pick_project_folder(window: Window) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        window
+            .dialog()
+            .file()
+            .set_title("选择项目根目录")
+            .blocking_pick_folder()
+            .map(|folder| folder.to_string())
+    })
+    .await
+    .map_err(|e| format!("选择目录失败: {e}"))
+}
+
+#[tauri::command]
+async fn get_recent_commits(path: String, limit: Option<usize>) -> Result<Vec<CommitItem>, String> {
     let target = Path::new(&path);
     if !target.exists() {
         return Err(format!("路径不存在: {}", path));
     }
     let limit = limit.unwrap_or(12).clamp(1, 50);
-    Ok(recent_commits(target, limit))
+    tauri::async_runtime::spawn_blocking(move || recent_commits(Path::new(&path), limit))
+        .await
+        .map_err(|e| format!("读取最近提交失败: {e}"))
 }
 
 #[tauri::command]
@@ -249,15 +282,18 @@ fn save_note(project_id: String, content: String) -> Result<(), String> {
     let mut config = previous_config.clone();
     // Start from authoritative SQLite notes so config.json mirrors the database.
     let mut notes = db.load_notes().map_err(|e| e.to_string())?;
-    notes.insert(project_id.clone(), content.clone());
+    if content.is_empty() {
+        notes.remove(&project_id);
+    } else {
+        notes.insert(project_id.clone(), content.clone());
+    }
     config.notes = notes;
     save_config(&config)
         .map_err(|e| format!("保存备注失败：无法写入配置文件（SQLite 未修改）: {}", e))?;
     if let Err(e) = db.save_note(&project_id, &content) {
         // Roll back the config mirror so both stores stay consistent on DB failure.
-        let rollback = save_config(&previous_config).map_err(|re| {
-            format!("保存备注失败: {}；且回滚配置文件失败: {}", e, re)
-        });
+        let rollback = save_config(&previous_config)
+            .map_err(|re| format!("保存备注失败: {}；且回滚配置文件失败: {}", e, re));
         return Err(match rollback {
             Err(msg) => msg,
             Ok(()) => format!("保存备注失败（已回滚配置文件）: {}", e),
@@ -274,7 +310,6 @@ fn open_todo(project_path: String, file: String, line: usize) -> Result<(), Stri
     }
     let rel = Path::new(&file);
     let safe_rel = !file.trim().is_empty()
-        && !file.contains("..")
         && !file.contains(':')
         && !rel.is_absolute()
         && rel
@@ -290,8 +325,7 @@ fn open_todo(project_path: String, file: String, line: usize) -> Result<(), Stri
     if !abs.starts_with(&root_canon) || !abs.is_file() {
         return Err(format!("目标文件不在项目目录内或不是文件: {}", file));
     }
-    let abs_str = abs.to_string_lossy().into_owned();
-    let abs_clean = abs_str.strip_prefix(r"\\?\").unwrap_or(&abs_str);
+    let abs_clean = regular_path(&abs.to_string_lossy());
     let locator = format!("{}:{}", abs_clean, line);
 
     #[cfg(windows)]
@@ -338,9 +372,10 @@ fn open_todo(project_path: String, file: String, line: usize) -> Result<(), Stri
 }
 
 #[tauri::command]
-fn get_ai_status() -> Result<AiStatus, String> {
-    let config = load_config().ai;
-    Ok(ai_status(&config))
+async fn get_ai_status() -> Result<AiStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| ai_status(&load_config().ai))
+        .await
+        .map_err(|e| format!("检测本地 AI 失败: {e}"))
 }
 
 #[tauri::command]
@@ -354,24 +389,24 @@ async fn start_ai_model() -> Result<AiStatus, String> {
 }
 
 #[tauri::command]
-fn stop_ai_model() -> Result<AiStatus, String> {
-    stop_server()
+async fn stop_ai_model() -> Result<AiStatus, String> {
+    tauri::async_runtime::spawn_blocking(stop_server)
+        .await
+        .map_err(|e| format!("停止本地模型失败: {e}"))?
 }
 
 #[tauri::command]
 fn update_ai_config(ai: AiConfig) -> Result<AiConfig, String> {
+    validate_config(&ai)?;
     // Notes are authoritative in SQLite; never let a stale frontend config wipe them.
     let db = Database::open_default().map_err(|e| e.to_string())?;
     let mut config = load_config();
-    let previous_ai = config.ai.clone();
-    let managed_before = ai_status(&previous_ai).managed;
-    let model_or_port_changed =
-        previous_ai.model != ai.model || previous_ai.port != ai.port || previous_ai.llama_exe != ai.llama_exe;
+    let restart_required = config.ai != ai;
     config.notes = db.load_notes().map_err(|e| e.to_string())?;
     config.ai = ai.clone();
     save_config(&config).map_err(|e| e.to_string())?;
-    if model_or_port_changed && managed_before {
-        let _ = stop_server();
+    if restart_required {
+        cleanup_on_exit();
     }
     Ok(ai)
 }
@@ -389,6 +424,7 @@ async fn ai_analyze_project(projectId: String) -> Result<AiAnalysis, String> {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .on_window_event(|_window, event| {
             if let tauri::WindowEvent::Destroyed = event {
                 cleanup_on_exit();
@@ -416,6 +452,7 @@ fn main() {
             update_rules,
             reveal_in_explorer,
             get_recent_commits,
+            pick_project_folder,
             save_note,
             open_todo,
             get_ai_status,
@@ -444,10 +481,7 @@ mod tests {
         );
         assert_eq!(
             split_command_line(r#"C:\tools\editor.exe --flag="a b""#),
-            vec![
-                r"C:\tools\editor.exe".to_string(),
-                "--flag=a b".to_string(),
-            ]
+            vec![r"C:\tools\editor.exe".to_string(), "--flag=a b".to_string(),]
         );
         assert_eq!(
             split_command_line(r#"  "code.cmd" -g  "#),

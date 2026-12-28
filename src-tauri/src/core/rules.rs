@@ -1,7 +1,7 @@
 use crate::core::model::{
     DashboardProject, ProjectAssessment, ProjectInfo, ProjectStatus, RuleConfig,
 };
-use crate::core::paths::{ensure_cache_dir, rules_path};
+use crate::core::paths::{ensure_cache_dir, rules_path, write_atomic};
 use serde::{Deserialize, Serialize};
 
 /// Clamp user-editable thresholds to sane ranges and keep
@@ -113,7 +113,7 @@ pub fn save_rules_to(path: &std::path::Path, rules: &RuleConfig) -> std::io::Res
     };
     let text = serde_json::to_string_pretty(&out)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(path, text)
+    write_atomic(path, text.as_bytes())
 }
 
 fn days_idle_of(project: &ProjectInfo, now: i64) -> i64 {
@@ -133,7 +133,12 @@ fn scaled(value: usize, factor: i64) -> i64 {
     (value.min(i64::MAX as usize) as i64).saturating_mul(factor)
 }
 
-fn compute_score(project: &ProjectInfo, rules: &RuleConfig, status: ProjectStatus, days_idle: i64) -> i32 {
+fn compute_score(
+    project: &ProjectInfo,
+    rules: &RuleConfig,
+    status: ProjectStatus,
+    days_idle: i64,
+) -> i32 {
     let mut score: i64 = match status {
         ProjectStatus::Attention => 1000,
         ProjectStatus::Active => 300,
@@ -172,12 +177,12 @@ fn build_reasons(
 
     if git.dirty_files > 0 {
         if days_idle <= 3 {
-            reasons.push(format!("有 {} 个未提交文件，最近还在动", git.dirty_files));
+            reasons.push(format!("{} 个未提交文件，近 3 天有活动", git.dirty_files));
         } else if days_idle == i64::MAX {
             reasons.push(format!("有 {} 个未提交文件", git.dirty_files));
         } else {
             reasons.push(format!(
-                "有 {} 个未提交文件，已 {} 天未动",
+                "{} 个未提交文件，已 {} 天无活动",
                 git.dirty_files, days_idle
             ));
         }
@@ -185,12 +190,7 @@ fn build_reasons(
 
     if project.todo_count >= rules.todo_threshold {
         reasons.push(format!(
-            "有 {} 个 TODO/FIXME/HACK，达到阈值 {}",
-            project.todo_count, rules.todo_threshold
-        ));
-    } else if project.todo_count > 0 {
-        reasons.push(format!(
-            "有 {} 个 TODO/FIXME/HACK（阈值 {}）",
+            "{} 条 TODO 等标记，达到阈值 {}",
             project.todo_count, rules.todo_threshold
         ));
     }
@@ -205,24 +205,26 @@ fn build_reasons(
     }
 
     let idle_days = days_idle.max(0) as u64;
-    if status == ProjectStatus::Stalled {
-        reasons.push(format!("已 {} 天无活动，且无未决项", days_idle));
-    } else if idle_days >= rules.attention_stale_days {
-        reasons.push(format!("已 {} 天未动，但仍有未决事项", days_idle));
+    if days_idle == i64::MAX {
+        reasons.push("暂无文件改动或提交记录".into());
+    } else if status == ProjectStatus::Stalled {
+        reasons.push(format!("已 {} 天无活动，暂无未决事项", days_idle));
+    } else if status == ProjectStatus::Attention && idle_days >= rules.attention_stale_days {
+        reasons.push(format!("已 {} 天无活动，仍有未决事项", days_idle));
     }
 
-    if git.commits_30d > 0 || days_idle <= 3 {
-        match (git.commits_30d > 0, days_idle <= 3) {
-            (true, true) => reasons.push(format!(
-                "最近 30 天有 {} 次提交，最近还在动",
-                git.commits_30d
-            )),
-            (true, false) => reasons.push(format!("最近 30 天有 {} 次提交", git.commits_30d)),
-            (false, true) => reasons.push("最近 3 天内有文件改动".to_string()),
-            (false, false) => unreachable!(),
-        }
+    if git.commits_30d > 0 {
+        reasons.push(format!("近 30 天有 {} 次提交", git.commits_30d));
+    } else if days_idle <= 3 && git.dirty_files == 0 {
+        reasons.push("近 3 天有活动".into());
     }
 
+    if project.todo_count > 0 && project.todo_count < rules.todo_threshold {
+        reasons.push(format!(
+            "{} 条 TODO 等标记，低于阈值 {}",
+            project.todo_count, rules.todo_threshold
+        ));
+    }
     if git.stash_count > 0 {
         reasons.push(format!("有 {} 个 stash 未清理", git.stash_count));
     }
@@ -254,8 +256,8 @@ pub fn assess(project: &ProjectInfo, rules: &RuleConfig, now: i64) -> ProjectAss
         || (rules.check_tests && !project.structure.has_tests);
 
     let idle_days = days_idle.max(0) as u64;
-    let stale_with_pending = idle_days >= rules.attention_stale_days
-        && (project.todo_count > 0 || git.stash_count > 0);
+    let stale_with_pending =
+        idle_days >= rules.attention_stale_days && (project.todo_count > 0 || git.stash_count > 0);
 
     let status = if has_pending || stale_with_pending {
         ProjectStatus::Attention
@@ -274,17 +276,21 @@ pub fn assess(project: &ProjectInfo, rules: &RuleConfig, now: i64) -> ProjectAss
 }
 
 /// Assess all projects and sort by `(status.rank(), Reverse(score), name)`.
-pub fn assess_all(
-    projects: &[ProjectInfo],
+pub fn assess_all(projects: &[ProjectInfo], rules: &RuleConfig, now: i64) -> Vec<DashboardProject> {
+    assess_owned(projects.iter().cloned(), rules, now)
+}
+
+/// The GUI owns its scan result, including potentially hundreds of TODOs per project.
+pub fn assess_owned(
+    projects: impl IntoIterator<Item = ProjectInfo>,
     rules: &RuleConfig,
     now: i64,
 ) -> Vec<DashboardProject> {
-    let rules = normalize(rules);
     let mut result: Vec<DashboardProject> = projects
-        .iter()
+        .into_iter()
         .map(|project| DashboardProject {
-            project: project.clone(),
-            assessment: assess(project, &rules, now),
+            assessment: assess(&project, rules, now),
+            project,
         })
         .collect();
     result.sort_by(|a, b| {
@@ -351,6 +357,21 @@ mod tests {
     }
 
     #[test]
+    fn reasons_explain_missing_activity_and_only_flag_real_pending_work() {
+        let rules = RuleConfig::default();
+        let no_time = assess(&make_project("empty", None), &rules, NOW);
+        assert_eq!(no_time.reasons, ["暂无文件改动或提交记录"]);
+        let mut recent = make_project("clean", Some(16));
+        let clean = assess(&recent, &rules, NOW);
+        assert_eq!(clean.status, ProjectStatus::Active);
+        assert!(!clean.reasons.iter().any(|r| r.contains("未决")));
+        recent.todo_count = 1;
+        recent.structure.has_tests = false;
+        let missing = assess(&recent, &rules, NOW);
+        assert!(missing.reasons[0].contains("测试"));
+    }
+
+    #[test]
     fn dirty_files_trigger_attention_with_count_reason() {
         let mut p = make_project("dirty", Some(0));
         p.git.dirty_files = 5;
@@ -358,7 +379,7 @@ mod tests {
         assert_eq!(a.status, ProjectStatus::Attention);
         assert_eq!(a.status_label, "该关注");
         assert!(a.reasons[0].contains("5 个未提交文件"), "{:?}", a.reasons);
-        assert!(a.reasons[0].contains("最近还在动"), "{:?}", a.reasons);
+        assert!(a.reasons[0].contains("近 3 天有活动"), "{:?}", a.reasons);
     }
 
     #[test]
@@ -368,7 +389,10 @@ mod tests {
         p.todo_count = rules.todo_threshold;
         let a = assess(&p, &rules, NOW);
         assert_eq!(a.status, ProjectStatus::Attention);
-        assert!(a.reasons.iter().any(|r| r.contains("TODO") && r.contains("10")));
+        assert!(a
+            .reasons
+            .iter()
+            .any(|r| r.contains("TODO") && r.contains("10")));
 
         p.todo_count = rules.todo_threshold - 1;
         p.last_modified = Some(NOW);
@@ -383,7 +407,10 @@ mod tests {
         let default_rules = RuleConfig::default();
         let a = assess(&p, &default_rules, NOW);
         assert_eq!(a.status, ProjectStatus::Attention);
-        assert!(a.reasons.iter().any(|r| r.contains("README") && r.contains("测试")));
+        assert!(a
+            .reasons
+            .iter()
+            .any(|r| r.contains("README") && r.contains("测试")));
 
         let relaxed = RuleConfig {
             check_readme: false,
@@ -392,7 +419,10 @@ mod tests {
         };
         let a = assess(&p, &relaxed, NOW);
         assert_eq!(a.status, ProjectStatus::Active);
-        assert!(!a.reasons.iter().any(|r| r.contains("README") || r.contains("测试")));
+        assert!(!a
+            .reasons
+            .iter()
+            .any(|r| r.contains("README") || r.contains("测试")));
     }
 
     #[test]
@@ -446,9 +476,15 @@ mod tests {
         let text = fs::read_to_string(path).expect("read rules.json");
         let json: serde_json::Value = serde_json::from_str(&text).expect("valid json");
         assert!(json.get("_说明").is_some(), "missing _说明: {}", text);
-        assert_eq!(json["_说明"]["stale_days"], "无未决项且超过该天数无活动 -> 已搁置");
+        assert_eq!(
+            json["_说明"]["stale_days"],
+            "无未决项且超过该天数无活动 -> 已搁置"
+        );
         assert_eq!(json["stale_days"], 45);
-        assert!(same_rules(&load_rules_from(path), &rules), "roundtrip mismatch");
+        assert!(
+            same_rules(&load_rules_from(path), &rules),
+            "roundtrip mismatch"
+        );
 
         // Legacy config without attention_stale_days -> default 14.
         fs::write(path, r#"{"stale_days": 30, "todo_threshold": 10}"#).unwrap();
@@ -503,7 +539,13 @@ mod tests {
         let mut attention_high_b = make_project("attention-high-b", Some(0));
         attention_high_b.git.dirty_files = 8;
 
-        let projects = vec![stalled, active, attention_low, attention_high_b, attention_high];
+        let projects = vec![
+            stalled,
+            active,
+            attention_low,
+            attention_high_b,
+            attention_high,
+        ];
         let ranked = assess_all(&projects, &RuleConfig::default(), NOW);
         let names: Vec<&str> = ranked.iter().map(|d| d.project.name.as_str()).collect();
         assert_eq!(

@@ -1,12 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   getAiStatus,
-  getDashboard,
   startAiModel,
   stopAiModel,
   type AiConfig,
   type AiStatus,
-  type AppConfig,
 } from '../lib/api';
 import {
   IconAlert,
@@ -18,6 +16,7 @@ import {
 } from '../lib/icons';
 
 interface AiSettingsProps {
+  config: AiConfig;
   onSaveAiConfig: (ai: AiConfig) => Promise<AiConfig>;
   onToast: (message: string, kind?: 'success' | 'error') => void;
 }
@@ -42,8 +41,8 @@ function errorMessage(err: unknown, fallback: string): string {
 
 function formatModelSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '未知大小';
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-  return `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+  return `${Math.max(1, Math.round(bytes / 1024 ** 2))} MiB`;
 }
 
 function runtimeStatus(status: AiStatus): { text: string; tone: 'ok' | 'warn' | 'muted' } {
@@ -53,22 +52,20 @@ function runtimeStatus(status: AiStatus): { text: string; tone: 'ok' | 'warn' | 
   if (status.running && status.managed) {
     return { text: '由 Pulseboard 托管，启动中', tone: 'warn' };
   }
-  if (status.running || (status.ready && !status.managed)) {
-    return { text: '外部服务复用', tone: 'ok' };
-  }
+  if (status.ready) return { text: '外部服务已就绪', tone: 'ok' };
+  if (status.running) return { text: '端口已占用，服务未就绪', tone: 'warn' };
   return { text: '未启动', tone: 'muted' };
 }
 
-function toDraft(status: AiStatus, base: AiConfig | null): AiDraft {
-  // 表单绑定已保存的配置值；状态中的自动探测结果只作为展示与兜底，避免保存时误固化
+function toDraft(config: AiConfig): AiDraft {
   return {
-    enabled: base?.enabled ?? false,
-    llama_exe: base ? (base.llama_exe ?? '') : (status.llama_exe ?? ''),
-    models_dir: base?.models_dir || status.models_dir || DEFAULT_MODELS_DIR,
-    model: base ? (base.model ?? '') : (status.selected_model ?? ''),
-    port: String(base?.port ?? status.port ?? 9940),
-    context_size: String(base?.context_size ?? 4096),
-    n_gpu_layers: String(base?.n_gpu_layers ?? 99),
+    enabled: config.enabled,
+    llama_exe: config.llama_exe ?? '',
+    models_dir: config.models_dir || DEFAULT_MODELS_DIR,
+    model: config.model ?? '',
+    port: String(config.port),
+    context_size: String(config.context_size),
+    n_gpu_layers: String(config.n_gpu_layers),
   };
 }
 
@@ -80,7 +77,7 @@ function toConfig(draft: AiDraft): AiConfig {
     model: draft.model || null,
     port: Number(draft.port.trim()),
     context_size: Number(draft.context_size.trim()),
-    n_gpu_layers: Number(draft.n_gpu_layers.trim()),
+    n_gpu_layers: draft.n_gpu_layers.trim() ? Number(draft.n_gpu_layers) : NaN,
   };
 }
 
@@ -97,28 +94,20 @@ function validate(config: AiConfig): string | null {
   return null;
 }
 
-export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
+export function AiSettings({ config, onSaveAiConfig, onToast }: AiSettingsProps) {
   const [status, setStatus] = useState<AiStatus | null>(null);
-  const [configBase, setConfigBase] = useState<AiConfig | null>(null);
-  const [draft, setDraft] = useState<AiDraft | null>(null);
+  const [draft, setDraft] = useState<AiDraft>(() => toDraft(config));
   const [dirty, setDirty] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<BusyAction>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadStatus = useCallback(async (syncDraft: boolean) => {
-    const [nextStatus, snapshot] = await Promise.all([getAiStatus(), getDashboard()]);
-    const savedAi = (snapshot.config as AppConfig & { ai?: AiConfig }).ai ?? null;
-    setStatus(nextStatus);
-    setConfigBase(savedAi);
-    if (syncDraft) setDraft(toDraft(nextStatus, savedAi));
-  }, []);
-
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    void loadStatus(true)
+    void getAiStatus()
+      .then((next) => { if (!cancelled) setStatus(next); })
       .catch((err) => {
         if (!cancelled) setError(errorMessage(err, '无法读取本地 AI 状态'));
       })
@@ -128,10 +117,28 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
     return () => {
       cancelled = true;
     };
-  }, [loadStatus]);
+  }, []);
+
+  // Keep an open settings page in sync after idle shutdown, without polling
+  // when the model is off or an action is pending.
+  useEffect(() => {
+    if (!status?.managed || busy) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void getAiStatus().then((next) => {
+        if (!cancelled) setStatus(next);
+      }).catch(() => {
+        if (!cancelled) setError('无法更新托管服务状态，请刷新重试');
+      });
+    }, status.ready ? 30_000 : 2_000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [status, busy]);
 
   const updateField = <K extends keyof AiDraft>(key: K, value: AiDraft[K]) => {
-    setDraft((prev) => (prev ? { ...prev, [key]: value } : prev));
+    setDraft((prev) => ({ ...prev, [key]: value }));
     setDirty(true);
   };
 
@@ -139,7 +146,7 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
     setBusy('refresh');
     setError(null);
     try {
-      await loadStatus(!dirty);
+      setStatus(await getAiStatus());
       onToast('本地 AI 状态已刷新', 'success');
     } catch (err) {
       setError(errorMessage(err, '刷新状态失败'));
@@ -149,7 +156,6 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
   };
 
   const save = async () => {
-    if (!draft) return;
     const config = toConfig(draft);
     const invalid = validate(config);
     if (invalid) {
@@ -160,16 +166,7 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
     setError(null);
     try {
       const saved = await onSaveAiConfig(config);
-      setConfigBase(saved);
-      setDraft({
-        enabled: saved.enabled,
-        llama_exe: saved.llama_exe ?? '',
-        models_dir: saved.models_dir || DEFAULT_MODELS_DIR,
-        model: saved.model ?? '',
-        port: String(saved.port),
-        context_size: String(saved.context_size),
-        n_gpu_layers: String(saved.n_gpu_layers),
-      });
+      setDraft(toDraft(saved));
       setDirty(false);
       setStatus(await getAiStatus());
       onToast('本地 AI 配置已保存', 'success');
@@ -188,7 +185,6 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
     try {
       const next = await startAiModel();
       setStatus(next);
-      if (!dirty) setDraft(toDraft(next, configBase));
       onToast(next.ready ? '本地模型已就绪' : '本地模型启动中，请稍后刷新状态', 'success');
     } catch (err) {
       const text = errorMessage(err, '启动模型失败');
@@ -216,23 +212,26 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
   };
 
   const runtime = status ? runtimeStatus(status) : null;
-  const usableModels = status?.models.filter((model) => !model.is_mmproj) ?? [];
-  const mmprojCount = status?.models.filter((model) => model.is_mmproj).length ?? 0;
-  const canStart = Boolean(status?.llama_exe && status && !status.running && usableModels.length > 0);
+  const usableModels = status?.models ?? [];
+  const startHint = dirty ? '请先保存配置'
+    : !config.enabled ? '启用按需推理并保存后，才可启动模型'
+    : status?.running ? '服务已在运行'
+    : !status?.llama_exe ? '请配置 llama.cpp 可执行文件'
+    : !status.selected_model ? '请先选择可用的对话模型' : '';
 
   return (
     <div className="page">
       <header className="page-header">
         <div className="page-header__text">
           <h1 className="page-title">本地 AI</h1>
-          <p className="page-subtitle">按需调用本机 llama.cpp 模型生成项目洞察，无需联网、不上传项目数据</p>
+          <p className="page-subtitle">可选功能。项目扫描和状态判定始终由本地规则完成。</p>
         </div>
         <div className="page-header__controls">
           <button
             type="button"
             className="btn btn--secondary btn--sm"
             onClick={() => void refresh()}
-            disabled={busy !== null}
+            disabled={loading || busy !== null}
           >
             <IconRefresh size={14} /> 刷新状态
           </button>
@@ -250,7 +249,7 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
           <div>
             <h2 className="settings-card__title">运行状态</h2>
             <p className="settings-card__desc">
-              按需启动：仅在项目详情点击「AI 洞察」时才拉起模型，平时不占用显存与内存。
+              点击「启动模型」或「AI 洞察」后加载。托管模型空闲 5 分钟或退出应用后自动停止。
             </p>
           </div>
           <span className="settings-card__icon">
@@ -263,11 +262,11 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
         ) : status && runtime ? (
           <>
             <div className="ai-status-grid">
-              <div className="ai-status-chip" title={status.llama_exe ?? '未找到 llama-server.exe'}>
-                <span className="ai-status-chip__label">llama-server 可执行文件</span>
+              <div className="ai-status-chip" title={status.llama_exe ?? '未找到 llama.exe 或 llama-server.exe'}>
+                <span className="ai-status-chip__label">llama.cpp 可执行文件</span>
                 <span className={`ai-status-chip__value ai-status-chip__value--${status.llama_exe ? 'ok' : 'warn'}`}>
-                  {status.llama_exe ? '已找到路径' : '未找到'} ·{' '}
-                  <span className="ai-status-chip__path">{status.llama_exe ?? '请配置 llama-server.exe 路径'}</span>
+                  {status.llama_exe ? '已检测到' : '未找到'}
+                  <span className="ai-status-chip__path">{status.llama_exe ?? '填写 llama.exe 或 llama-server.exe 路径'}</span>
                 </span>
               </div>
               <div className="ai-status-chip">
@@ -277,10 +276,9 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
                 </span>
               </div>
               <div className="ai-status-chip" title={status.models_dir}>
-                <span className="ai-status-chip__label">模型目录（默认 {DEFAULT_MODELS_DIR}）</span>
+                <span className="ai-status-chip__label">模型目录</span>
                 <span className="ai-status-chip__value ai-status-chip__value--muted mono">
-                  {status.models_dir || DEFAULT_MODELS_DIR} · {usableModels.length} 个可用模型
-                  {mmprojCount > 0 ? ` · ${mmprojCount} 个 mmproj` : ''}
+                  {status.models_dir || DEFAULT_MODELS_DIR} · {usableModels.length} 个对话模型
                 </span>
               </div>
               <div className="ai-status-chip">
@@ -291,27 +289,26 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
               </div>
             </div>
 
-            {status.llama_exe === null ? (
+            {status.llama_exe === null && !status.ready ? (
               <div className="settings-warning ai-hint">
                 <IconAlert size={16} />
                 <div>
-                  <strong>尚未找到 llama-server 可执行文件</strong>
+                  <strong>尚未找到 llama.cpp 可执行文件</strong>
                   <p>
-                    请在下方「本地 AI 设置」中填写 <code>llama-server.exe</code> 的完整路径，或将可执行文件加入 PATH。
-                    模型文件请放在 <code>{DEFAULT_MODELS_DIR}</code>，它们会保留在原目录，不会被复制进 Pulseboard 便携缓存。
+                    请在下方填写 <code>llama.exe</code> 或 <code>llama-server.exe</code> 的完整路径。
                   </p>
                 </div>
               </div>
             ) : null}
 
-            {status.models.length === 0 ? (
+            {usableModels.length === 0 && !status.ready ? (
               <div className="settings-warning ai-hint">
                 <IconAlert size={16} />
                 <div>
-                  <strong>模型目录中未发现 GGUF 模型</strong>
+                  <strong>未发现 GGUF 对话模型</strong>
                   <p>
                     请将 <code>.gguf</code> 模型文件放入 <code>{status.models_dir || DEFAULT_MODELS_DIR}</code> 后点击「刷新状态」。
-                    模型始终留在 <code>{DEFAULT_MODELS_DIR}</code>，不会复制进便携缓存；迁移程序时请单独拷贝该目录。
+                    视觉投影、嵌入和重排文件不会列为对话模型。
                   </p>
                 </div>
               </div>
@@ -325,18 +322,17 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
           <div>
             <h2 className="settings-card__title">本地 AI 设置</h2>
             <p className="settings-card__desc">
-              配置可执行文件、模型目录与推理参数；模型文件与可执行文件均保留在原位置，不随便携缓存复制。
+              仅连接 127.0.0.1。分析时会向该端口的本地服务发送项目状态、提交摘要、待办样例和已保存的备注。
             </p>
           </div>
         </div>
 
-        {draft ? (
-          <>
+        <fieldset className="ai-fields" disabled={busy !== null || loading}>
             <div className="rule-fields">
               <div className="rule-field">
                 <div className="rule-field__info">
                   <label htmlFor="ai-enabled">启用按需推理</label>
-                  <p>按需启动：仅点击 AI 洞察时才拉起模型，不会在程序启动时常驻进程。</p>
+                  <p>关闭并保存后会停止由 Pulseboard 启动的服务。</p>
                 </div>
                 <button
                   id="ai-enabled"
@@ -355,7 +351,7 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
 
               <div className="rule-field">
                 <div className="rule-field__info">
-                  <label htmlFor="ai-llama-exe">llama-server 可执行文件</label>
+                  <label htmlFor="ai-llama-exe">llama.cpp 可执行文件</label>
                   <p>留空则自动检测 PATH 与常见安装位置，也可直接填写绝对路径。</p>
                 </div>
                 <div className="ai-field__control">
@@ -365,6 +361,7 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
                     type="text"
                     value={draft.llama_exe}
                     onChange={(event) => updateField('llama_exe', event.target.value)}
+                    autoComplete="off"
                     placeholder={status?.llama_exe ?? '例如 D:\\llama.cpp\\llama-server.exe'}
                   />
                 </div>
@@ -381,7 +378,11 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
                     className="text-input mono"
                     type="text"
                     value={draft.models_dir}
-                    onChange={(event) => updateField('models_dir', event.target.value)}
+                    onChange={(event) => {
+                      const models_dir = event.target.value;
+                      setDraft((prev) => ({ ...prev, models_dir, model: '' }));
+                      setDirty(true);
+                    }}
                     placeholder={DEFAULT_MODELS_DIR}
                   />
                 </div>
@@ -390,7 +391,9 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
               <div className="rule-field">
                 <div className="rule-field__info">
                   <label htmlFor="ai-model">当前模型</label>
-                  <p>仅列出 GGUF 主模型；mmproj 视觉投影文件会自动忽略，无需手动选择。</p>
+                  <p>{(draft.models_dir.trim() || DEFAULT_MODELS_DIR) !== status?.models_dir && status
+                    ? '保存新目录后将重新检测对话模型。'
+                    : '自动选择优先使用对话模型，忽略视觉投影、嵌入和重排文件。'}</p>
                 </div>
                 <div className="ai-field__control">
                   <div className="select-wrap">
@@ -398,16 +401,15 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
                       id="ai-model"
                       value={draft.model}
                       onChange={(event) => updateField('model', event.target.value)}
-                      disabled={status?.models.length === 0}
+                      disabled={!status || (draft.models_dir.trim() || DEFAULT_MODELS_DIR) !== status.models_dir || (!usableModels.length && !draft.model)}
                     >
-                      <option value="">未选择模型</option>
-                      {status?.models.map((model) => (
-                        <option key={model.path} value={model.name} disabled={model.is_mmproj}>
+                      <option value="">自动选择</option>
+                      {usableModels.map((model) => (
+                        <option key={model.path} value={draft.model === model.name ? model.name : model.path}>
                           {model.name} · {formatModelSize(model.size_bytes)}
-                          {model.is_mmproj ? '（mmproj，不可选）' : ''}
                         </option>
                       ))}
-                      {draft.model && !status?.models.some((model) => model.name === draft.model) ? (
+                      {draft.model && !usableModels.some((model) => model.name === draft.model || model.path === draft.model) ? (
                         <option value={draft.model}>{draft.model}（未在当前目录找到）</option>
                       ) : null}
                     </select>
@@ -487,8 +489,8 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
                 type="button"
                 className="btn btn--secondary"
                 onClick={() => void start()}
-                disabled={busy !== null || !canStart}
-                title={!status?.llama_exe || usableModels.length === 0 ? '请先配置可执行文件并选择模型' : undefined}
+                disabled={busy !== null || !!startHint}
+                title={startHint || undefined}
               >
                 {busy === 'start' ? <span className="spinner spinner--sm" /> : <IconPlay size={14} />}
                 启动模型
@@ -503,12 +505,9 @@ export function AiSettings({ onSaveAiConfig, onToast }: AiSettingsProps) {
                 {busy === 'stop' ? <span className="spinner spinner--sm" /> : <IconStop size={14} />}
                 停止模型
               </button>
-              <span className="settings-footnote">保存后可在项目详情点击「AI 洞察」按需拉起模型。</span>
+              <span className="settings-footnote">{dirty ? '有未保存的修改' : startHint || '也可从项目详情启动推理。'}</span>
             </div>
-          </>
-        ) : (
-          <div className="settings-empty">正在加载本地 AI 配置…</div>
-        )}
+        </fieldset>
       </section>
     </div>
   );

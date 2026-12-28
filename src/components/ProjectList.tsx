@@ -2,6 +2,7 @@ import { memo } from 'react';
 import type { DashboardProject, RuleConfig } from '../lib/api';
 import { formatNumber, formatRelativeTime } from '../lib/format';
 import { IconExternal, IconFolderOpen } from '../lib/icons';
+import { projectTags } from '../lib/status';
 import { StatusBadge } from './StatusBadge';
 
 interface ProjectListProps {
@@ -36,8 +37,10 @@ export const ProjectList = memo(function ProjectList({
         <tbody>
           {items.map((item) => {
             const { project, assessment } = item;
+            const { labels, title } = projectTags(project.structure, 2);
             return (
               <tr
+                aria-label={project.name}
                 key={project.id}
                 tabIndex={0}
                 onClick={() => onOpen(item)}
@@ -75,30 +78,10 @@ export const ProjectList = memo(function ProjectList({
                   {assessment.reasons[0] ?? '暂无异常'}
                 </td>
                 <td>
-                  <div className="cell-tags">
-                    {(() => {
-                      const seen = new Set<string>();
-                      const unique = [...project.structure.languages, ...project.structure.tech_stack]
-                        .filter((name) => {
-                          const key = name.toLowerCase();
-                          if (seen.has(key)) return false;
-                          seen.add(key);
-                          return true;
-                        })
-                        .slice(0, 4);
-                      return unique.length > 0 ? (
-                        unique.map((name, idx) => (
-                          <span
-                            className={idx < 2 ? 'tag tag--language' : 'tag tag--tech'}
-                            key={`tag-${name}`}
-                          >
-                            {name}
-                          </span>
-                        ))
-                      ) : (
-                        <span className="text-muted">—</span>
-                      );
-                    })()}
+                  <div className="cell-tags" title={title}>
+                    {labels.length ? labels.map(({ name, type }) => (
+                      <span className={`tag tag--${type}`} key={name}>{name}</span>
+                    )) : <span className="text-muted">—</span>}
                   </div>
                 </td>
                 <td className="align-right num">{formatNumber(project.todo_count)}</td>
@@ -106,7 +89,7 @@ export const ProjectList = memo(function ProjectList({
                   {project.git.is_repo ? formatNumber(project.git.dirty_files) : '—'}
                 </td>
                 <td className="align-right text-muted">{formatRelativeTime(project.last_modified)}</td>
-                <td className="cell-branch" title={project.git.branch ?? '非 Git 仓库'}>
+                <td className="cell-branch" title={project.git.branch ?? (project.git.is_repo ? '分离 HEAD' : '非 Git 仓库')}>
                   {project.git.branch ?? '—'}
                 </td>
                 <td>
@@ -117,7 +100,7 @@ export const ProjectList = memo(function ProjectList({
                     {rules.check_tests && !project.structure.has_tests ? (
                       <span className="hint-chip">缺测试</span>
                     ) : null}
-                    {project.structure.has_readme && project.structure.has_tests ? (
+                    {(!rules.check_readme || project.structure.has_readme) && (!rules.check_tests || project.structure.has_tests) ? (
                       <span className="text-muted">—</span>
                     ) : null}
                   </div>

@@ -30,7 +30,8 @@ import { statusMeta } from '../lib/status';
 import { StatusBadge } from './StatusBadge';
 
 interface DetailDrawerProps {
-  item: DashboardProject | null;
+  item: DashboardProject;
+  aiEnabled: boolean;
   rules: RuleConfig;
   note: string;
   onClose: () => void;
@@ -53,6 +54,7 @@ function toRelativePath(projectPath: string, file: string): string {
 
 export function DetailDrawer({
   item,
+  aiEnabled,
   rules,
   note,
   onClose,
@@ -62,8 +64,10 @@ export function DetailDrawer({
   onNavigateAi,
   onToast,
 }: DetailDrawerProps) {
-  const projectId = item?.project.id ?? null;
-  const projectPath = item?.project.path ?? null;
+  const projectId = item.project.id;
+  const projectPath = item.project.path;
+  const head = item.project.git.head_hash;
+  const closeButton = useRef<HTMLButtonElement>(null);
 
   const [draft, setDraft] = useState(note);
   const [savingNote, setSavingNote] = useState(false);
@@ -93,9 +97,9 @@ export function DetailDrawer({
 
   // 切换项目/关闭抽屉时取消过期请求并清空残留状态，避免提交记录竞态
   useEffect(() => {
-    if (!projectPath) {
+    if (!projectPath || !head) {
       setCommits([]);
-      setCommitsStatus('loading');
+      setCommitsStatus('ready');
       setCommitsError(null);
       return;
     }
@@ -117,25 +121,23 @@ export function DetailDrawer({
     return () => {
       cancelled = true;
     };
-  }, [projectPath, commitReload]);
+  }, [projectPath, head, commitReload]);
 
   useEffect(() => {
-    if (!item) return;
+    closeButton.current?.focus();
     const handleKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape' && !event.isComposing) onClose();
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [item, onClose]);
-
-  if (!item) return null;
+  }, [onClose]);
 
   const { project, assessment } = item;
   const meta = statusMeta(assessment.status);
   const { structure, git } = project;
   const noteDirty = draft !== note;
   const visibleTodos = project.todos.slice(0, 30);
-  const hiddenTodoCount = Math.max(0, project.todos.length - visibleTodos.length);
+  const hiddenTodoCount = Math.max(0, project.todo_count - visibleTodos.length);
 
   const handleSaveNote = async () => {
     if (savingNote) return;
@@ -154,7 +156,7 @@ export function DetailDrawer({
   };
 
   const handleAnalyze = async () => {
-    if (!item || analyzing) return;
+    if (!aiEnabled || analyzing) return;
     const seq = ++analysisSeqRef.current;
     const targetId = item.project.id;
     setAnalyzing(true);
@@ -194,7 +196,7 @@ export function DetailDrawer({
               </span>
             </div>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose} title="关闭 (Esc)" aria-label="关闭详情">
+          <button type="button" className="icon-btn" onClick={onClose} ref={closeButton} title="关闭 (Esc)" aria-label="关闭详情">
             <IconX size={17} />
           </button>
         </div>
@@ -233,10 +235,10 @@ export function DetailDrawer({
                 type="button"
                 className="btn btn--secondary btn--sm"
                 disabled={analyzing}
-                onClick={() => void handleAnalyze()}
+                onClick={aiEnabled ? () => void handleAnalyze() : onNavigateAi}
               >
                 {analyzing ? <span className="spinner spinner--sm" /> : <IconSpark size={13} />}
-                {analyzing ? '分析中…' : 'AI 洞察'}
+                {analyzing ? '分析中…' : aiEnabled ? 'AI 洞察' : '设置本地 AI'}
               </button>
             </div>
             {analyzing ? (
@@ -272,7 +274,7 @@ export function DetailDrawer({
               </div>
             ) : (
               <div className="drawer-empty-inline">
-                使用本机 llama.cpp 模型生成项目摘要与建议，按需启动，不上传项目数据。
+                {aiEnabled ? '仅调用本机模型。分析会使用已保存的备注和最多 12 条待办。' : '按需推理已关闭。启用后可生成项目摘要和下一步建议。'}
               </div>
             )}
           </section>
@@ -444,6 +446,7 @@ export function DetailDrawer({
               </span>
             </div>
             <textarea
+              aria-label="我的备注"
               className="drawer-note__input"
               rows={4}
               value={draft}

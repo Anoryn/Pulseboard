@@ -50,6 +50,10 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
       setError('天数与 TODO 阈值需为 1 ~ 3650 之间的整数');
       return;
     }
+    if (values[1] > values[0]) {
+      setError('议题升级天数不能超过停滞天数');
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -99,7 +103,7 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
           <div className="rule-field">
             <div className="rule-field__info">
               <label htmlFor="rule-stale-days">停滞天数（已搁置）</label>
-              <p>无提交、无文件改动超过该天数，且没有其他待处理事项时判定为「已搁置」。</p>
+              <p>无提交、无文件改动达到该天数，且没有待处理事项时判定为「已搁置」。</p>
             </div>
             <div className="number-input-wrap">
               <input
@@ -118,7 +122,7 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
           <div className="rule-field">
             <div className="rule-field__info">
               <label htmlFor="rule-attention-stale-days">议题升级天数（该关注）</label>
-              <p>存在未处理事项且停滞达到该天数时，将风险升级为「该关注」。</p>
+              <p>停滞达到该天数，且仍有待办标记或 Git 暂存记录（stash）时，标为「该关注」。</p>
             </div>
             <div className="number-input-wrap">
               <input
@@ -199,7 +203,7 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
             <IconCheck size={15} /> {saving ? '保存中…' : '保存规则'}
           </button>
           <span className="settings-footnote">
-            保存后可立即刷新重新评估 · 也可直接编辑 <code>cache\rules.json</code>
+            保存后自动重新评估 · 也可直接编辑 <code>cache\rules.json</code>
           </span>
         </div>
       </section>

@@ -7,29 +7,59 @@ interface RulesSettingsProps {
   onSaveRules: (rules: RuleConfig) => Promise<void>;
 }
 
+interface RulesDraft {
+  stale_days: string;
+  attention_stale_days: string;
+  todo_threshold: string;
+  check_readme: boolean;
+  check_tests: boolean;
+}
+
+function toDraft(rules: RuleConfig): RulesDraft {
+  return {
+    stale_days: String(rules.stale_days),
+    attention_stale_days: String(rules.attention_stale_days),
+    todo_threshold: String(rules.todo_threshold),
+    check_readme: rules.check_readme,
+    check_tests: rules.check_tests,
+  };
+}
+
 export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
-  const [draft, setDraft] = useState<RuleConfig>(rules);
+  const [draft, setDraft] = useState<RulesDraft>(() => toDraft(rules));
+  const rulesSignature = JSON.stringify(rules);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    setDraft(rules);
-  }, [rules]);
+    setDraft(toDraft(rules));
+    // 仅后端规则值实际变化时同步，避免后台扫描覆盖未保存输入
+  }, [rulesSignature]);
 
   const setNumber = (key: 'stale_days' | 'attention_stale_days' | 'todo_threshold', value: string) => {
-    setDraft((prev) => ({ ...prev, [key]: value === '' ? 0 : Number(value) }));
+    setDraft((prev) => ({ ...prev, [key]: value }));
   };
 
   const save = async () => {
-    const values = [draft.stale_days, draft.attention_stale_days, draft.todo_threshold];
-    if (values.some((value) => !Number.isInteger(value) || value < 1 || value > 3650)) {
+    const raw = [draft.stale_days, draft.attention_stale_days, draft.todo_threshold];
+    const values = raw.map((item) => Number(item.trim()));
+    if (
+      raw.some((item) => item.trim() === '') ||
+      values.some((value) => !Number.isInteger(value) || value < 1 || value > 3650)
+    ) {
       setError('天数与 TODO 阈值需为 1 ~ 3650 之间的整数');
       return;
     }
     setSaving(true);
     setError(null);
     try {
-      await onSaveRules(draft);
+      await onSaveRules({
+        stale_days: values[0],
+        attention_stale_days: values[1],
+        todo_threshold: values[2],
+        check_readme: draft.check_readme,
+        check_tests: draft.check_tests,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存规则失败');
     } finally {

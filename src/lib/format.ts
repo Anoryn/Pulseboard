@@ -3,7 +3,9 @@ export function unixSecondsToMs(seconds: number | null | undefined): number | nu
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) {
     return null;
   }
-  return seconds * 1000;
+  const ms = seconds * 1000;
+  // 超界时间戳会产生 Invalid Date，统一按空值处理
+  return Number.isFinite(new Date(ms).getTime()) ? ms : null;
 }
 
 export function formatRelativeTime(
@@ -34,6 +36,7 @@ export function formatExactTime(seconds: number | null | undefined): string {
 }
 
 export function formatNumber(value: number): string {
+  if (!Number.isFinite(value)) return '—';
   return value.toLocaleString('zh-CN');
 }
 
@@ -47,6 +50,7 @@ export function formatDuration(ms: number): string {
 }
 
 export function formatInterval(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '未启用';
   if (seconds < 60) return `每 ${seconds} 秒`;
   if (seconds < 3600) {
     const min = seconds / 60;

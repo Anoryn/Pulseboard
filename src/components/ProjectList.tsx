@@ -36,6 +36,8 @@ export function ProjectList({ items, rules, onOpen, onReveal }: ProjectListProps
                 tabIndex={0}
                 onClick={() => onOpen(item)}
                 onKeyDown={(event) => {
+                  // 内部「定位」按钮的键盘事件不应冒泡触发打开详情
+                  if (event.target !== event.currentTarget || event.nativeEvent.isComposing) return;
                   if (event.key === 'Enter' || event.key === ' ') {
                     event.preventDefault();
                     onOpen(item);

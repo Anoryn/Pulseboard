@@ -20,6 +20,10 @@ interface SettingsProps {
 
 const INTERVAL_PRESETS = [60, 300, 900, 1800];
 
+function isWindowsAbsolutePath(path: string): boolean {
+  return /^[A-Za-z]:\\/.test(path) || /^\\\\[^\\]+\\[^\\]+/.test(path);
+}
+
 export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsProps) {
   const { config } = data;
   const configSignature = JSON.stringify(config);
@@ -59,8 +63,8 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
 
   const addRoot = async () => {
     const cleaned = normalizeInputPath(rootInput);
-    if (!cleaned) {
-      setError('请输入有效的 Windows 根目录路径，例如 D:\\Projects');
+    if (!cleaned || !isWindowsAbsolutePath(cleaned)) {
+      setError('请输入有效的 Windows 根目录绝对路径，例如 D:\\Projects');
       return;
     }
     if (roots.some((item) => item.toLowerCase() === cleaned.toLowerCase())) {
@@ -107,8 +111,8 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
 
   const addIgnorePath = async () => {
     const cleaned = normalizeInputPath(pathInput);
-    if (!cleaned) {
-      setError('请输入要忽略的绝对路径');
+    if (!cleaned || !isWindowsAbsolutePath(cleaned)) {
+      setError('请输入要忽略的 Windows 绝对路径，例如 D:\\Projects\\Temp');
       return;
     }
     if (paths.some((item) => item.toLowerCase() === cleaned.toLowerCase())) {

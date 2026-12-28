@@ -307,13 +307,27 @@ export function Dashboard({
 
           {visibleProjects.length === 0 ? (
             <div className="empty-filter">
-              <div className="empty-filter__title">没有匹配的项目</div>
-              <p>试试调整搜索关键词或状态筛选条件。</p>
+              <div className="empty-filter__title">
+                {hasFilters ? '没有匹配的项目' : '尚未发现项目'}
+              </div>
+              <p>
+                {hasFilters
+                  ? '试试调整搜索关键词或状态筛选条件。'
+                  : '当前根目录下未识别到项目，可检查目录内容或调整忽略规则。'}
+              </p>
               {hasFilters ? (
                 <button type="button" className="btn btn--secondary" onClick={clearFilters}>
                   清除筛选
                 </button>
-              ) : null}
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn--secondary"
+                  onClick={() => onNavigate('roots')}
+                >
+                  检查根目录与忽略规则
+                </button>
+              )}
             </div>
           ) : view === 'card' ? (
             <div className="project-grid">

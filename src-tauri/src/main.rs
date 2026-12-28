@@ -14,14 +14,102 @@ use pulseboard_core::core::scanner::scan_with_progress;
 use std::path::{Component, Path};
 use tauri::{Emitter, WebviewWindowBuilder, Window};
 
+/// Split a command line into tokens while honoring double quotes, so values like
+/// `"C:\Program Files\Editor\Code.exe" -g` are parsed as program + arguments.
+fn split_command_line(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_quotes = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            if in_quotes && chars.peek() == Some(&'"') {
+                chars.next();
+                current.push('"');
+            } else {
+                in_quotes = !in_quotes;
+            }
+            in_token = true;
+        } else if c.is_whitespace() && !in_quotes {
+            if in_token {
+                tokens.push(std::mem::take(&mut current));
+                in_token = false;
+            }
+        } else {
+            current.push(c);
+            in_token = true;
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+#[cfg(windows)]
+fn quote_cmd_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty()
+        || arg.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '(' | ')')
+        });
+    if needs_quotes {
+        format!("\"{}\"", arg.replace('"', "\"\""))
+    } else {
+        arg.to_string()
+    }
+}
+
+/// Launch a user-configured editor (or VS Code fallback) with `locator` appended.
+/// `.cmd`/`.bat` shims are executed through `cmd /C` because CreateProcess cannot run them.
+#[cfg(windows)]
+fn spawn_editor(command_line: &str, locator: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut parts = split_command_line(command_line);
+    if parts.is_empty() || parts[0].is_empty() {
+        return false;
+    }
+    let program = parts.remove(0);
+    let is_batch = Path::new(&program)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+
+    let mut cmd = if is_batch {
+        // `""<program>" <args...>"` survives cmd.exe /C quote stripping; raw_arg avoids
+        // Rust's `\"` escaping, which cmd.exe does not interpret as an escape.
+        let mut line = format!("\"\"{}\"", program);
+        for arg in &parts {
+            line.push(' ');
+            line.push_str(&quote_cmd_arg(arg));
+        }
+        line.push(' ');
+        line.push_str(&quote_cmd_arg(locator));
+        line.push('"');
+        let mut c = std::process::Command::new("cmd.exe");
+        c.raw_arg(format!("/C {}", line));
+        c
+    } else {
+        let mut c = std::process::Command::new(&program);
+        c.args(&parts).arg(locator);
+        c
+    };
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn().is_ok()
+}
+
 fn build_dashboard(
     last_scan_at: Option<i64>,
     scan_duration_ms: u64,
     incremental: bool,
 ) -> Result<DashboardData, String> {
-    let config = load_config();
     let rules = load_rules();
     let db = Database::open_default().map_err(|e| e.to_string())?;
+    let mut config = load_config();
+    // SQLite is authoritative for notes; config.json is a synced mirror.
+    config.notes = db.load_notes().map_err(|e| e.to_string())?;
     let snapshot = db.load_snapshot().map_err(|e| e.to_string())?;
     let raw_projects: Vec<_> = snapshot.into_iter().map(|d| d.project).collect();
     let projects = assess_all(&raw_projects, &rules, chrono::Utc::now().timestamp());
@@ -139,11 +227,24 @@ fn save_note(project_id: String, content: String) -> Result<(), String> {
         return Err("备注内容不能超过 20000 个字符".to_string());
     }
     let db = Database::open_default().map_err(|e| e.to_string())?;
-    db.save_note(&project_id, &content)
-        .map_err(|e| e.to_string())?;
-    let mut config = load_config();
-    config.notes.insert(project_id, content);
-    save_config(&config).map_err(|e| e.to_string())?;
+    let previous_config = load_config();
+    let mut config = previous_config.clone();
+    // Start from authoritative SQLite notes so config.json mirrors the database.
+    let mut notes = db.load_notes().map_err(|e| e.to_string())?;
+    notes.insert(project_id.clone(), content.clone());
+    config.notes = notes;
+    save_config(&config)
+        .map_err(|e| format!("保存备注失败：无法写入配置文件（SQLite 未修改）: {}", e))?;
+    if let Err(e) = db.save_note(&project_id, &content) {
+        // Roll back the config mirror so both stores stay consistent on DB failure.
+        let rollback = save_config(&previous_config).map_err(|re| {
+            format!("保存备注失败: {}；且回滚配置文件失败: {}", e, re)
+        });
+        return Err(match rollback {
+            Err(msg) => msg,
+            Ok(()) => format!("保存备注失败（已回滚配置文件）: {}", e),
+        });
+    }
     Ok(())
 }
 
@@ -177,23 +278,13 @@ fn open_todo(project_path: String, file: String, line: usize) -> Result<(), Stri
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
         if let Ok(editor) = std::env::var("PULSEBOARD_EDITOR") {
-            let editor = editor.trim();
-            if !editor.is_empty() {
-                let mut cmd = std::process::Command::new(editor);
-                cmd.arg(&locator).creation_flags(CREATE_NO_WINDOW);
-                if cmd.spawn().is_ok() {
-                    return Ok(());
-                }
+            if spawn_editor(editor.trim(), &locator) {
+                return Ok(());
             }
         }
-        for exe in ["code", "code.cmd"] {
-            let mut cmd = std::process::Command::new(exe);
-            cmd.arg("-g").arg(&locator).creation_flags(CREATE_NO_WINDOW);
-            if cmd.spawn().is_ok() {
+        for candidate in ["code -g", "code.cmd -g"] {
+            if spawn_editor(candidate, &locator) {
                 return Ok(());
             }
         }
@@ -206,11 +297,15 @@ fn open_todo(project_path: String, file: String, line: usize) -> Result<(), Stri
     #[cfg(not(windows))]
     {
         if let Ok(editor) = std::env::var("PULSEBOARD_EDITOR") {
-            let editor = editor.trim();
-            if !editor.is_empty() {
-                let mut cmd = std::process::Command::new(editor);
-                cmd.arg(&locator);
-                if cmd.spawn().is_ok() {
+            let mut parts = split_command_line(editor.trim());
+            if !parts.is_empty() && !parts[0].is_empty() {
+                let program = parts.remove(0);
+                if std::process::Command::new(program)
+                    .args(&parts)
+                    .arg(&locator)
+                    .spawn()
+                    .is_ok()
+                {
                     return Ok(());
                 }
             }
@@ -253,4 +348,33 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("Pulseboard 启动失败");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_command_line;
+
+    #[test]
+    fn split_command_line_handles_quotes_and_args() {
+        assert_eq!(
+            split_command_line(r#""C:\Program Files\VS Code\Code.exe" -g --wait"#),
+            vec![
+                r"C:\Program Files\VS Code\Code.exe".to_string(),
+                "-g".to_string(),
+                "--wait".to_string(),
+            ]
+        );
+        assert_eq!(
+            split_command_line(r#"C:\tools\editor.exe --flag="a b""#),
+            vec![
+                r"C:\tools\editor.exe".to_string(),
+                "--flag=a b".to_string(),
+            ]
+        );
+        assert_eq!(
+            split_command_line(r#"  "code.cmd" -g  "#),
+            vec!["code.cmd", "-g"]
+        );
+        assert!(split_command_line("   ").is_empty());
+    }
 }

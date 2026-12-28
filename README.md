@@ -23,7 +23,7 @@ E:\Anoryn\Pulseboard\
 │   ├── icons\                  # 应用图标
 │   ├── build.rs
 │   └── src\
-│       ├── lib.rs / main.rs    # Tauri 命令与窗口初始化
+│       ├── lib.rs / main.rs    # 核心库导出 / Tauri 命令与窗口初始化
 │       ├── bin\pulseboard-cli.rs
 │       └── core\
 │           ├── model.rs        # 共享数据结构与配置
@@ -78,7 +78,7 @@ cargo tauri dev --features gui                  # 开发模式运行（前端热
 2. 首页默认「该关注」排前，支持搜索、状态筛选、排序、卡片/列表切换；点击路径可在资源管理器中定位。
 3. 阈值可直接编辑 `cache\rules.json`（含中文 `_说明`），或在「规则设置」页面修改；保存后立即重新评估状态。
 4. 定时刷新按 `config.json` 的 `refresh_interval_sec`（默认 300 秒）执行；右上角可手动「刷新」。
-5. 重启应用后，SQLite 快照、备注（M3 接入详情页）、忽略列表与根目录配置均保留。
+5. 重启应用后，SQLite 快照、详情页备注、忽略列表与根目录配置均保留。
 
 ## M3 使用与验证（详情抽屉深度信息）
 
@@ -97,6 +97,24 @@ cargo clippy --features gui --all-targets -- -D warnings
 3. **最近提交**：只读采集最近 12 条提交（hash、标题、作者、时间），`git log` 调用沿用 5 秒超时与只读安全约束；非 Git 仓库或无提交显示空态。
 
 安全边界：`open_todo` 拒绝绝对路径、`..` 与越界路径，仅允许打开项目目录内已存在的相对文件；`update_config` 始终以 SQLite 中的备注为准，避免旧配置覆盖备注。
+
+## M4 构建、打包与验收
+
+```bash
+cd E:\Anoryn\Pulseboard
+pnpm build                                     # 前端类型检查与构建
+pnpm tauri build                               # 生成 MSI 安装包
+cd src-tauri
+cargo test --features gui --lib                # 32 项核心单测
+cargo test --features gui --bins               # 1 项命令解析单测
+cargo clippy --features gui --all-targets -- -D warnings
+```
+
+- `tauri.conf.json` 的 `build.features = ["gui"]` 确保打包选择 GUI 主程序（`pulseboard.exe`）而非 CLI；`bundle.icon` 指向多尺寸 `icons/icon.ico` 与 `icons/icon.png`。
+- 产物：`src-tauri\target\release\bundle\msi\Pulseboard_0.1.0_x64_en-US.msi`（约 6.25 MiB，含 GUI 主程序与产品图标）。
+- CLI 端到端验收（3 个 fixture 仓库，独立 `PULSEBOARD_CACHE`）：首次增量扫描 3 项目 / 6 TODO / 215ms，二次增量复用 3 项缓存 / 204ms，全量扫描 199ms，加入忽略规则后 2 项目 / 5 TODO / 156ms，全程无警告。
+- 便携目录约定：打包后 `cache\` 位于 exe 同目录。若安装到 `Program Files` 导致普通用户不可写，请将程序整体复制到可写目录后运行，或通过 `PULSEBOARD_CACHE` 指定数据目录。
+- 编辑器定位：`PULSEBOARD_EDITOR` 支持带引号路径与参数，Windows 下 `.cmd/.bat` 启动器经 `cmd /C` 调用；备注以 SQLite 为权威存储，`config.json` 为同步镜像。
 
 ## 状态规则（M2）
 

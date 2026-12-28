@@ -29,20 +29,25 @@ export function ProjectCard({ item, rules, onOpen, onReveal }: ProjectCardProps)
   const { project, assessment } = item;
   const meta = statusMeta(assessment.status);
   const seen = new Set<string>();
-  const addUnique = (name: string) => {
-    const key = name.toLowerCase();
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  };
-  const languages = project.structure.languages.filter(addUnique).slice(0, 2);
-  const tech = project.structure.tech_stack.filter(addUnique).slice(0, MAX_TAGS - languages.length);
+  const unique = (items: string[]) =>
+    items.filter((name) => {
+      const key = name.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  const uniqueLanguages = unique(project.structure.languages);
+  const uniqueTech = unique(project.structure.tech_stack);
+  const languages = uniqueLanguages.slice(0, 2);
+  const tech = uniqueTech.slice(0, MAX_TAGS - languages.length);
   const hiddenCount =
-    Math.max(0, project.structure.languages.length - languages.length) +
-    Math.max(0, project.structure.tech_stack.length - tech.length);
+    Math.max(0, uniqueLanguages.length - languages.length) +
+    Math.max(0, uniqueTech.length - tech.length);
   const reason = assessment.reasons[0] ?? '暂未发现需要关注的问题';
 
   const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    // 内部「定位」按钮的键盘事件不应冒泡触发打开详情
+    if (event.target !== event.currentTarget || event.nativeEvent.isComposing) return;
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       onOpen(item);

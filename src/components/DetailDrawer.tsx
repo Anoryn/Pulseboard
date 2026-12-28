@@ -70,12 +70,16 @@ export function DetailDrawer({
   // 切换项目或保存结果同步时刷新草稿
   useEffect(() => {
     setDraft(note);
-    setSavingNote(false);
   }, [projectId, note]);
 
-  // 切换项目时取消过期请求，避免提交记录竞态
+  // 切换项目/关闭抽屉时取消过期请求并清空残留状态，避免提交记录竞态
   useEffect(() => {
-    if (!projectPath) return;
+    if (!projectPath) {
+      setCommits([]);
+      setCommitsStatus('loading');
+      setCommitsError(null);
+      return;
+    }
     let cancelled = false;
     setCommits([]);
     setCommitsStatus('loading');
@@ -355,7 +359,7 @@ export function DetailDrawer({
               placeholder="记录项目进度、下一步计划或注意事项…（Ctrl+Enter 保存）"
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={(event) => {
-                if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   void handleSaveNote();
                 }

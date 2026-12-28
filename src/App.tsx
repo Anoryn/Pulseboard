@@ -47,6 +47,7 @@ export default function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const scanningRef = useRef(false);
+  const savedVersionRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback(
@@ -65,8 +66,15 @@ export default function App() {
     setProgress(null);
     setError(null);
     try {
+      const version = savedVersionRef.current;
       const next = await scanProjects(full);
-      setData(next);
+      setData((prev) => {
+        // 扫描期间若保存了配置/规则/备注，勿用扫描启动时读取的旧配置覆盖
+        if (prev && savedVersionRef.current !== version) {
+          return { ...next, config: prev.config, rules: prev.rules };
+        }
+        return next;
+      });
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -153,6 +161,7 @@ export default function App() {
   const handleSaveConfig = useCallback(
     async (config: AppConfig, notice: string) => {
       const saved = await updateConfig(config);
+      savedVersionRef.current += 1;
       setData((prev) => (prev ? { ...prev, config: saved, rules: saved.rules } : prev));
       showToast(notice, 'success', { label: '立即扫描', onClick: () => void runScan(false) });
     },
@@ -162,6 +171,7 @@ export default function App() {
   const handleSaveRules = useCallback(
     async (rules: RuleConfig) => {
       const saved = await updateRules(rules);
+      savedVersionRef.current += 1;
       setData((prev) =>
         prev ? { ...prev, rules: saved, config: { ...prev.config, rules: saved } } : prev,
       );
@@ -175,6 +185,7 @@ export default function App() {
 
   const handleSaveNote = useCallback(async (projectId: string, content: string) => {
     await saveNote(projectId, content);
+    savedVersionRef.current += 1;
     setData((prev) => {
       if (!prev) return prev;
       const notes = { ...prev.config.notes };
@@ -200,6 +211,13 @@ export default function App() {
   }, []);
 
   const handleCloseDrawer = useCallback(() => setSelectedId(null), []);
+
+  // 项目被移除时清理选中态，避免重新出现后抽屉自动弹出
+  useEffect(() => {
+    if (selectedId && data && !data.projects.some((item) => item.project.id === selectedId)) {
+      setSelectedId(null);
+    }
+  }, [data, selectedId]);
 
   const warnings = data?.warnings ?? [];
   const selectedProject =
@@ -291,6 +309,7 @@ export default function App() {
       </main>
 
       <DetailDrawer
+        key={selectedId ?? 'closed'}
         item={selectedProject}
         rules={data.rules}
         note={selectedId ? (data.config.notes[selectedId] ?? '') : ''}

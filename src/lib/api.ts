@@ -107,6 +107,41 @@ export interface ScanProgress {
   message: string;
 }
 
+export interface AiConfig {
+  enabled: boolean;
+  llama_exe: string | null;
+  models_dir: string;
+  model: string | null;
+  port: number;
+  context_size: number;
+  n_gpu_layers: number;
+}
+
+export interface AiModelInfo {
+  name: string;
+  path: string;
+  size_bytes: number;
+  is_mmproj: boolean;
+}
+
+export interface AiStatus {
+  llama_exe: string | null;
+  models_dir: string;
+  models: AiModelInfo[];
+  selected_model: string | null;
+  port: number;
+  running: boolean;
+  managed: boolean;
+  ready: boolean;
+}
+
+export interface AiAnalysis {
+  project_id: string;
+  model: string;
+  summary: string;
+  created_at: number;
+}
+
 /** 统一封装后端调用错误，便于界面展示可读的中文提示。 */
 export class ApiError extends Error {
   readonly command: string;
@@ -176,4 +211,24 @@ export function openTodo(projectPath: string, file: string, line: number): Promi
 
 export function onScanProgress(handler: (payload: ScanProgress) => void): Promise<UnlistenFn> {
   return listen<ScanProgress>('scan-progress', (event) => handler(event.payload));
+}
+
+export function getAiStatus(): Promise<AiStatus> {
+  return call<AiStatus>('get_ai_status');
+}
+
+export function startAiModel(): Promise<AiStatus> {
+  return call<AiStatus>('start_ai_model');
+}
+
+export function stopAiModel(): Promise<AiStatus> {
+  return call<AiStatus>('stop_ai_model');
+}
+
+export function updateAiConfig(ai: AiConfig): Promise<AiConfig> {
+  return call<AiConfig>('update_ai_config', { ai });
+}
+
+export function aiAnalyzeProject(projectId: string): Promise<AiAnalysis> {
+  return call<AiAnalysis>('ai_analyze_project', { projectId });
 }

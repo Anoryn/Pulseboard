@@ -169,7 +169,85 @@ pub struct ScanProgress {
     pub message: String,
 }
 
+/// On-demand local llama.cpp settings. Disabled by default so normal
+/// startup incurs zero AI overhead.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    pub enabled: bool,
+    /// None = auto-discover `llama-server.exe`.
+    pub llama_exe: Option<String>,
+    pub models_dir: String,
+    /// Absolute path or path relative to `models_dir`.
+    pub model: Option<String>,
+    pub port: u16,
+    pub context_size: u32,
+    pub n_gpu_layers: i32,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            llama_exe: None,
+            models_dir: r"E:\AIModels".to_string(),
+            model: None,
+            port: 9940,
+            context_size: 4096,
+            n_gpu_layers: 99,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiModelInfo {
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub is_mmproj: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiStatus {
+    pub llama_exe: Option<String>,
+    pub models_dir: String,
+    pub models: Vec<AiModelInfo>,
+    pub selected_model: Option<String>,
+    pub port: u16,
+    /// Port listening or managed child alive.
+    pub running: bool,
+    /// True if Pulseboard spawned the server.
+    pub managed: bool,
+    /// `/health` responded OK.
+    pub ready: bool,
+}
+
+impl Default for AiStatus {
+    fn default() -> Self {
+        let ai = AiConfig::default();
+        Self {
+            llama_exe: None,
+            models_dir: ai.models_dir,
+            models: Vec::new(),
+            selected_model: None,
+            port: ai.port,
+            running: false,
+            managed: false,
+            ready: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiAnalysis {
+    pub project_id: String,
+    pub model: String,
+    pub summary: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub roots: Vec<String>,
     pub ignore: IgnoreConfig,
@@ -177,6 +255,8 @@ pub struct AppConfig {
     pub rules: RuleConfig,
     #[serde(default)]
     pub notes: HashMap<String, String>,
+    #[serde(default)]
+    pub ai: AiConfig,
 }
 
 impl Default for AppConfig {
@@ -187,6 +267,7 @@ impl Default for AppConfig {
             refresh_interval_sec: 300,
             rules: RuleConfig::default(),
             notes: HashMap::new(),
+            ai: AiConfig::default(),
         }
     }
 }

@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  aiAnalyzeProject,
   getRecentCommits,
+  type AiAnalysis,
   type CommitItem,
   type DashboardProject,
   type RuleConfig,
@@ -13,6 +15,7 @@ import {
 } from '../lib/format';
 import {
   IconAlert,
+  IconArrowRight,
   IconBranch,
   IconCheck,
   IconClock,
@@ -34,6 +37,7 @@ interface DetailDrawerProps {
   onReveal: (path: string) => void;
   onSaveNote: (projectId: string, content: string) => Promise<void>;
   onOpenTodo: (projectPath: string, file: string, line: number) => void;
+  onNavigateAi: () => void;
   onToast: (message: string, kind?: 'success' | 'error') => void;
 }
 
@@ -55,6 +59,7 @@ export function DetailDrawer({
   onReveal,
   onSaveNote,
   onOpenTodo,
+  onNavigateAi,
   onToast,
 }: DetailDrawerProps) {
   const projectId = item?.project.id ?? null;
@@ -66,6 +71,20 @@ export function DetailDrawer({
   const [commitsStatus, setCommitsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [commitsError, setCommitsError] = useState<string | null>(null);
   const [commitReload, setCommitReload] = useState(0);
+  const [analysis, setAnalysis] = useState<AiAnalysis | null>(null);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const analysisSeqRef = useRef(0);
+
+  // 切换项目或卸载时取消过期的 AI 洞察请求并重置状态
+  useEffect(() => {
+    setAnalysis(null);
+    setAnalyzing(false);
+    setAnalysisError(null);
+    return () => {
+      analysisSeqRef.current += 1;
+    };
+  }, [projectId]);
 
   // 切换项目或保存结果同步时刷新草稿
   useEffect(() => {
@@ -134,6 +153,28 @@ export function DetailDrawer({
     }
   };
 
+  const handleAnalyze = async () => {
+    if (!item || analyzing) return;
+    const seq = ++analysisSeqRef.current;
+    const targetId = item.project.id;
+    setAnalyzing(true);
+    setAnalysis(null);
+    setAnalysisError(null);
+    try {
+      const result = await aiAnalyzeProject(targetId);
+      if (seq !== analysisSeqRef.current) return;
+      setAnalysis(result);
+      onToast('AI 洞察已生成', 'success');
+    } catch (err) {
+      if (seq !== analysisSeqRef.current) return;
+      const text = err instanceof Error ? err.message : '本地模型调用失败，请检查本地 AI 设置';
+      setAnalysisError(text);
+      onToast(`AI 洞察失败：${text}`, 'error');
+    } finally {
+      if (seq === analysisSeqRef.current) setAnalyzing(false);
+    }
+  };
+
   return (
     <div className="drawer-layer">
       <div className="drawer-backdrop" onClick={onClose} />
@@ -183,6 +224,57 @@ export function DetailDrawer({
                 </li>
               )}
             </ul>
+          </section>
+
+          <section className="drawer-section">
+            <div className="drawer-section__head">
+              <h3 className="drawer-section__title">AI 洞察</h3>
+              <button
+                type="button"
+                className="btn btn--secondary btn--sm"
+                disabled={analyzing}
+                onClick={() => void handleAnalyze()}
+              >
+                {analyzing ? <span className="spinner spinner--sm" /> : <IconSpark size={13} />}
+                {analyzing ? '分析中…' : 'AI 洞察'}
+              </button>
+            </div>
+            {analyzing ? (
+              <div className="ai-insight ai-insight--loading">
+                <span className="spinner spinner--sm" />
+                <span>正在调用本地模型…（首次启动可能需数十秒）</span>
+              </div>
+            ) : analysisError ? (
+              <div className="ai-insight ai-insight--error" role="alert">
+                <IconAlert size={14} />
+                <div className="ai-insight__body">
+                  <div>无法生成 AI 洞察：{analysisError}</div>
+                  <button type="button" className="ai-insight__link" onClick={onNavigateAi}>
+                    前往本地 AI 设置 <IconArrowRight size={12} />
+                  </button>
+                </div>
+              </div>
+            ) : analysis ? (
+              <div className="ai-insight">
+                <div className="ai-insight__meta">
+                  <IconSpark size={12} />
+                  <span title={analysis.model}>{analysis.model}</span>
+                  <span>·</span>
+                  <span>
+                    {formatExactTime(
+                      analysis.created_at > 1e12
+                        ? Math.floor(analysis.created_at / 1000)
+                        : analysis.created_at,
+                    )}
+                  </span>
+                </div>
+                <div className="ai-insight__summary">{analysis.summary}</div>
+              </div>
+            ) : (
+              <div className="drawer-empty-inline">
+                使用本机 llama.cpp 模型生成项目摘要与建议，按需启动，不上传项目数据。
+              </div>
+            )}
           </section>
 
           <div className="drawer-stats">

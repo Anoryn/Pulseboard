@@ -15,7 +15,7 @@ E:\Anoryn\Pulseboard\
 │   └── webcache\ / logs\       # 应用缓存与日志
 ├── src\                        # React/TypeScript 前端
 │   ├── lib\                    # Tauri 命令封装、格式化、状态映射、图标
-│   ├── components\             # 侧栏、仪表盘、卡片/列表、详情抽屉、设置、进度
+│   ├── components\             # 侧栏、仪表盘、卡片/列表、详情抽屉、设置、本地 AI 设置、进度
 │   └── styles.css              # 设计令牌与响应式样式
 ├── src-tauri\
 │   ├── Cargo.toml              # default = 核心 + CLI；gui feature = Tauri 应用
@@ -26,6 +26,7 @@ E:\Anoryn\Pulseboard\
 │       ├── lib.rs / main.rs    # 核心库导出 / Tauri 命令与窗口初始化
 │       ├── bin\pulseboard-cli.rs
 │       └── core\
+│           ├── ai.rs           # 按需 llama.cpp 本地推理（127.0.0.1，自动发现/拉起/回收）
 │           ├── model.rs        # 共享数据结构与配置
 │           ├── paths.rs        # 便携 cache 目录解析、C 盘警告
 │           ├── discovery.rs    # 项目根识别、噪声跳过、嵌套去重、忽略
@@ -115,6 +116,27 @@ cargo clippy --features gui --all-targets -- -D warnings
 - CLI 端到端验收（3 个 fixture 仓库，独立 `PULSEBOARD_CACHE`）：首次增量扫描 3 项目 / 6 TODO / 215ms，二次增量复用 3 项缓存 / 204ms，全量扫描 199ms，加入忽略规则后 2 项目 / 5 TODO / 156ms，全程无警告。
 - 便携目录约定：打包后 `cache\` 位于 exe 同目录。若安装到 `Program Files` 导致普通用户不可写，请将程序整体复制到可写目录后运行，或通过 `PULSEBOARD_CACHE` 指定数据目录。
 - 编辑器定位：`PULSEBOARD_EDITOR` 支持带引号路径与参数，Windows 下 `.cmd/.bat` 启动器经 `cmd /C` 调用；备注以 SQLite 为权威存储，`config.json` 为同步镜像。
+
+## M5 性能优化与按需本地 AI
+
+### 性能优化（基准：E:\Anoryn 下 9 个真实项目）
+
+- 后端：`static_info.rs` 采用字节级 TODO 预筛选（绝大多数文件不再分配 UTF-8 字符串或跑正则）、扩展名 `match` 查表、manifest 单次解析复用、移除重复 README 目录枚举；`discovery.rs` 消除忽略规则启用时的逐目录 `canonicalize`；`scanner.rs` 缓存内容一致跳过写入并原子 rename、进度事件 40ms 节流；`main.rs` 复用 SQLite 连接并避免扫描后二次评估。
+- 前端：`ProjectCard`/`ProjectList` 使用 `React.memo`、预计算小写搜索索引、设置/规则/详情/AI 页面懒加载与 React vendor 分包；首屏 JS 从 278.7 kB 降至 255.5 kB（-8.3%）。
+- 实测（CLI debug，`PULSEBOARD_CACHE=cache/bench`）：全量 4208ms → 3547ms（约 -16%，多次均值约 -22%）；增量 1400~1455ms → 1308~1333ms（约 -7%）。增量剩余耗时主要在 159k 文件的目录枚举与 git 子进程。
+
+### 按需本地 AI（llama.cpp）
+
+- 默认 `enabled=false`、不随启动拉起任何模型；仅在「本地 AI」页点击「启动模型」或详情抽屉点击「AI 洞察」时按需调用 `llama-server.exe`。
+- 模型根目录默认 `E:\AIModels`（不复制、不打包 GGUF，保持便携 cache 轻量）；支持 `PULSEBOARD_LLAMA_EXE` / `PULSEBOARD_LLAMA_BIN`、配置页指定可执行文件、自动扫描两层 `.gguf`（排除 mmproj 与 bge 嵌入/重排模型）、默认端口 9940、上下文 4096、`-ngl 99`。
+- 服务仅绑定 `127.0.0.1`；端口已监听则复用外部服务，仅回收由 Pulseboard 自启的子进程（窗口销毁时清理）；日志写入 `cache\logs\llama-pulseboard.log`；分析请求 POST `/v1/chat/completions`，基于项目状态、Git 指标、最多 12 条 TODO、技术栈与备注生成中文洞察。
+- 配置保存在 `cache\config.json` 的 `ai` 字段；旧配置文件无该字段时自动回退默认值。
+
+### 当前前置条件（尚未具备）
+
+1. 需在「本地 AI」设置中指定本机 `llama-server.exe` 路径（或设置 `PULSEBOARD_LLAMA_EXE`）；本机 PATH 中目前未检出该可执行文件。
+2. 需在 `E:\AIModels` 中选定用于对话的 GGUF 模型（现有 `Gemma-4-12B` / `Inkling-2-Mini` 等为 7~8.7 GB，需相应显存或内存；`bge-m3` 与 `bge-reranker-v2-m3` 为嵌入/重排模型，不会被自动选为对话模型）。
+3. 尚未实现流式输出、请求取消、批量项目洞察、嵌入检索（RAG）与离线模型下载管理。
 
 ## 状态规则（M2）
 

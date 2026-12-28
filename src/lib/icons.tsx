@@ -215,3 +215,23 @@ export const IconBox = (p: IconProps) => (
     <path d="M4 8l8 4.5L20 8M12 12.5v8" />
   </BaseIcon>
 );
+
+export const IconCpu = (p: IconProps) => (
+  <BaseIcon {...p}>
+    <rect x="6.5" y="6.5" width="11" height="11" rx="2" />
+    <rect x="9.5" y="9.5" width="5" height="5" rx="1" />
+    <path d="M9 3v3.5M15 3v3.5M9 17.5V21M15 17.5V21M3 9h3.5M3 15h3.5M17.5 9H21M17.5 15H21" />
+  </BaseIcon>
+);
+
+export const IconPlay = (p: IconProps) => (
+  <BaseIcon {...p}>
+    <path d="M8 5.5 18.5 12 8 18.5V5.5Z" />
+  </BaseIcon>
+);
+
+export const IconStop = (p: IconProps) => (
+  <BaseIcon {...p}>
+    <rect x="6" y="6" width="12" height="12" rx="2" />
+  </BaseIcon>
+);

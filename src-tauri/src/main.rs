@@ -1,10 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg(feature = "gui")]
 
+use pulseboard_core::core::ai::{
+    ai_status, analyze_project, cleanup_on_exit, ensure_server, stop_server,
+};
 use pulseboard_core::core::db::Database;
 use pulseboard_core::core::git::recent_commits;
 use pulseboard_core::core::model::{
-    AppConfig, CommitItem, DashboardData, DashboardProject, RuleConfig, ScanProgress,
+    AiAnalysis, AiConfig, AiStatus, AppConfig, CommitItem, DashboardData, DashboardProject,
+    RuleConfig, ScanProgress,
 };
 use pulseboard_core::core::paths::{
     cache_dir, ensure_cache_dir, load_config, normalize_path, save_config, system_drive_warning,
@@ -333,8 +337,63 @@ fn open_todo(project_path: String, file: String, line: usize) -> Result<(), Stri
     }
 }
 
+#[tauri::command]
+fn get_ai_status() -> Result<AiStatus, String> {
+    let config = load_config().ai;
+    Ok(ai_status(&config))
+}
+
+#[tauri::command]
+async fn start_ai_model() -> Result<AiStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = load_config().ai;
+        ensure_server(&config)
+    })
+    .await
+    .map_err(|e| format!("启动本地模型任务执行失败: {}", e))?
+}
+
+#[tauri::command]
+fn stop_ai_model() -> Result<AiStatus, String> {
+    stop_server()
+}
+
+#[tauri::command]
+fn update_ai_config(ai: AiConfig) -> Result<AiConfig, String> {
+    // Notes are authoritative in SQLite; never let a stale frontend config wipe them.
+    let db = Database::open_default().map_err(|e| e.to_string())?;
+    let mut config = load_config();
+    let previous_ai = config.ai.clone();
+    let managed_before = ai_status(&previous_ai).managed;
+    let model_or_port_changed =
+        previous_ai.model != ai.model || previous_ai.port != ai.port || previous_ai.llama_exe != ai.llama_exe;
+    config.notes = db.load_notes().map_err(|e| e.to_string())?;
+    config.ai = ai.clone();
+    save_config(&config).map_err(|e| e.to_string())?;
+    if model_or_port_changed && managed_before {
+        let _ = stop_server();
+    }
+    Ok(ai)
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+async fn ai_analyze_project(projectId: String) -> Result<AiAnalysis, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = load_config().ai;
+        analyze_project(&config, &projectId)
+    })
+    .await
+    .map_err(|e| format!("AI 分析任务执行失败: {}", e))?
+}
+
 fn main() {
     tauri::Builder::default()
+        .on_window_event(|_window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                cleanup_on_exit();
+            }
+        })
         .setup(|app| {
             ensure_cache_dir().map_err(|e| e.to_string())?;
             if !pulseboard_core::core::paths::rules_path().exists() {
@@ -358,7 +417,12 @@ fn main() {
             reveal_in_explorer,
             get_recent_commits,
             save_note,
-            open_todo
+            open_todo,
+            get_ai_status,
+            start_ai_model,
+            stop_ai_model,
+            update_ai_config,
+            ai_analyze_project
         ])
         .run(tauri::generate_context!())
         .expect("Pulseboard 启动失败");

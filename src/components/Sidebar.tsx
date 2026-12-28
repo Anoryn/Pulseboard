@@ -1,6 +1,6 @@
-import { IconFolder, IconGrid, IconSliders, IconWarning, PulseMark } from '../lib/icons';
+import { IconCpu, IconFolder, IconGrid, IconSliders, IconWarning, PulseMark } from '../lib/icons';
 
-export type NavKey = 'overview' | 'roots' | 'rules';
+export type NavKey = 'overview' | 'roots' | 'rules' | 'ai';
 
 interface SidebarProps {
   active: NavKey;
@@ -13,6 +13,7 @@ const NAV_ITEMS: Array<{ key: NavKey; label: string; icon: typeof IconGrid }> = 
   { key: 'overview', label: '总览', icon: IconGrid },
   { key: 'roots', label: '根目录与忽略', icon: IconFolder },
   { key: 'rules', label: '规则设置', icon: IconSliders },
+  { key: 'ai', label: '本地 AI', icon: IconCpu },
 ];
 
 export function Sidebar({ active, onNavigate, cacheDir, warnings }: SidebarProps) {

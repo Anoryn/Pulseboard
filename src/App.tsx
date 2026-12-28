@@ -7,8 +7,10 @@ import {
   revealInExplorer,
   saveNote,
   scanProjects,
+  updateAiConfig,
   updateConfig,
   updateRules,
+  type AiConfig,
   type AppConfig,
   type DashboardData,
   type DashboardProject,
@@ -25,6 +27,9 @@ const Settings = lazy(() =>
 );
 const RulesSettings = lazy(() =>
   import('./components/RulesSettings').then((mod) => ({ default: mod.RulesSettings })),
+);
+const AiSettings = lazy(() =>
+  import('./components/AiSettings').then((mod) => ({ default: mod.AiSettings })),
 );
 const DetailDrawer = lazy(() =>
   import('./components/DetailDrawer').then((mod) => ({ default: memo(mod.DetailDrawer) })),
@@ -196,6 +201,13 @@ export default function App() {
     [runScan, showToast],
   );
 
+  const handleSaveAiConfig = useCallback(async (ai: AiConfig) => {
+    const saved = await updateAiConfig(ai);
+    savedVersionRef.current += 1;
+    setData((prev) => (prev ? { ...prev, config: { ...prev.config, ai: saved } } : prev));
+    return saved;
+  }, []);
+
   const handleSaveNote = useCallback(async (projectId: string, content: string) => {
     await saveNote(projectId, content);
     savedVersionRef.current += 1;
@@ -235,6 +247,7 @@ export default function App() {
     [runReveal],
   );
   const handleDismissBanner = useCallback(() => setBannerDismissed(true), []);
+  const handleNavigateAi = useCallback(() => setActiveNav('ai'), []);
 
   // 项目被移除时清理选中态，避免重新出现后抽屉自动弹出
   useEffect(() => {
@@ -328,8 +341,10 @@ export default function App() {
               onSaveConfig={handleSaveConfig}
               onReveal={handleReveal}
             />
-          ) : (
+          ) : activeNav === 'rules' ? (
             <RulesSettings rules={data.rules} onSaveRules={handleSaveRules} />
+          ) : (
+            <AiSettings onSaveAiConfig={handleSaveAiConfig} onToast={showToast} />
           )}
         </Suspense>
       </main>
@@ -344,6 +359,7 @@ export default function App() {
           onReveal={handleReveal}
           onSaveNote={handleSaveNote}
           onOpenTodo={handleOpenTodo}
+          onNavigateAi={handleNavigateAi}
           onToast={showToast}
         />
       </Suspense>

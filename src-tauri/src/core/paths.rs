@@ -58,7 +58,7 @@ pub fn system_drive_warning() -> Option<String> {
     let start = dir.components().next()?.as_os_str().to_str()?;
     if start.eq_ignore_ascii_case("C:") {
         Some(format!(
-            "警告：Pulseboard 数据目录位于系统盘（{}）。请将整个 Pulseboard 目录迁移到非 C 盘（如 D:\\Pulseboard），以免依赖系统盘并便于 portable 迁移。",
+            "警告：Pulseboard 数据目录位于系统盘（{}）。请将整个 Pulseboard 目录迁移到非 C 盘（如 E:\\Anoryn\\Pulseboard），以免依赖系统盘并便于 portable 迁移。",
             dir.display()
         ))
     } else {

@@ -5,7 +5,7 @@
 ## 目录结构
 
 ```
-D:\Pulseboard\
+E:\Anoryn\Pulseboard\
 ├── cache\                      # 全部持久化数据（随程序拷走即迁移）
 │   ├── config.json             # 根目录、忽略列表、刷新间隔、备注
 │   ├── rules.json              # 可读的状态判定阈值（含中文 _说明）
@@ -40,7 +40,7 @@ D:\Pulseboard\
 
 ## 便携式存储约定
 
-- 开发时：`cache\` 位于源码根目录（如 `D:\Pulseboard\cache`）；打包后：位于 exe 同目录。
+- 开发时：`cache\` 位于源码根目录（如 `E:\Anoryn\Pulseboard\cache`）；打包后：位于 exe 同目录。当前项目固定位于 `E:\Anoryn\Pulseboard`，不再使用 D 盘旧路径。
 - 不使用 `%APPDATA%`、用户目录或系统临时目录；检测到位于 C 盘时输出明显迁移警告。
 - Tauri 应用目录通过 `appDirectoriesOverride` 指向 `./cache`，窗口创建时显式指定 `cache\webview` 作为 WebView2 用户数据目录；数据库、配置、日志均在同一目录。
 - 数据目录可通过 `PULSEBOARD_CACHE` 环境变量覆盖（仅用于测试/迁移）。
@@ -48,7 +48,7 @@ D:\Pulseboard\
 ## M1 使用与验证（扫描器 CLI）
 
 ```bash
-cd D:\Pulseboard\src-tauri
+cd E:\Anoryn\Pulseboard\src-tauri
 cargo test --lib                 # 扫描器单元测试
 cargo run --bin pulseboard-cli -- roots add "D:\你的项目根目录"
 cargo run --bin pulseboard-cli -- scan --incremental --pretty
@@ -63,7 +63,7 @@ cargo run --bin pulseboard-cli -- config
 ## M2 使用与验证（桌面仪表盘）
 
 ```bash
-cd D:\Pulseboard
+cd E:\Anoryn\Pulseboard
 pnpm install --config.strict-dep-builds=false
 pnpm build                                      # tsc + vite 构建前端
 cd src-tauri
@@ -79,6 +79,24 @@ cargo tauri dev --features gui                  # 开发模式运行（前端热
 3. 阈值可直接编辑 `cache\rules.json`（含中文 `_说明`），或在「规则设置」页面修改；保存后立即重新评估状态。
 4. 定时刷新按 `config.json` 的 `refresh_interval_sec`（默认 300 秒）执行；右上角可手动「刷新」。
 5. 重启应用后，SQLite 快照、备注（M3 接入详情页）、忽略列表与根目录配置均保留。
+
+## M3 使用与验证（详情抽屉深度信息）
+
+```bash
+cd E:\Anoryn\Pulseboard
+pnpm build
+cd src-tauri
+cargo test --features gui --lib                 # 32 项单测
+cargo clippy --features gui --all-targets -- -D warnings
+```
+
+点击任意项目打开详情抽屉后：
+
+1. **我的备注**：文本框支持 Ctrl+Enter 保存，写入 `cache\pulseboard.sqlite` 的 `notes` 表并同步 `config.json`；清空后保存即删除备注，切换项目自动同步草稿。
+2. **TODO / FIXME**：列出最多 30 条待办（超出显示剩余数量），点击条目调用 `open_todo` 在编辑器中定位到 `文件:行号`；默认尝试 VS Code（`code -g`），可通过 `PULSEBOARD_EDITOR` 指定编辑器，找不到时回退到资源管理器选中文件。
+3. **最近提交**：只读采集最近 12 条提交（hash、标题、作者、时间），`git log` 调用沿用 5 秒超时与只读安全约束；非 Git 仓库或无提交显示空态。
+
+安全边界：`open_todo` 拒绝绝对路径、`..` 与越界路径，仅允许打开项目目录内已存在的相对文件；`update_config` 始终以 SQLite 中的备注为准，避免旧配置覆盖备注。
 
 ## 状态规则（M2）
 

@@ -1,5 +1,10 @@
-import { useEffect } from 'react';
-import type { DashboardProject, RuleConfig } from '../lib/api';
+import { useEffect, useState } from 'react';
+import {
+  getRecentCommits,
+  type CommitItem,
+  type DashboardProject,
+  type RuleConfig,
+} from '../lib/api';
 import {
   formatExactTime,
   formatNumber,
@@ -11,12 +16,10 @@ import {
   IconBranch,
   IconCheck,
   IconClock,
-  IconCode,
   IconExternal,
   IconFile,
   IconFlask,
   IconFolderOpen,
-  IconInfo,
   IconSpark,
   IconX,
 } from '../lib/icons';
@@ -26,11 +29,73 @@ import { StatusBadge } from './StatusBadge';
 interface DetailDrawerProps {
   item: DashboardProject | null;
   rules: RuleConfig;
+  note: string;
   onClose: () => void;
   onReveal: (path: string) => void;
+  onSaveNote: (projectId: string, content: string) => Promise<void>;
+  onOpenTodo: (projectPath: string, file: string, line: number) => void;
+  onToast: (message: string, kind?: 'success' | 'error') => void;
 }
 
-export function DetailDrawer({ item, rules, onClose, onReveal }: DetailDrawerProps) {
+function toRelativePath(projectPath: string, file: string): string {
+  const normalizedFile = file.replace(/\\/g, '/');
+  const normalizedRoot = projectPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const prefix = `${normalizedRoot.toLowerCase()}/`;
+  if (normalizedFile.toLowerCase().startsWith(prefix)) {
+    return normalizedFile.slice(prefix.length);
+  }
+  return file;
+}
+
+export function DetailDrawer({
+  item,
+  rules,
+  note,
+  onClose,
+  onReveal,
+  onSaveNote,
+  onOpenTodo,
+  onToast,
+}: DetailDrawerProps) {
+  const projectId = item?.project.id ?? null;
+  const projectPath = item?.project.path ?? null;
+
+  const [draft, setDraft] = useState(note);
+  const [savingNote, setSavingNote] = useState(false);
+  const [commits, setCommits] = useState<CommitItem[]>([]);
+  const [commitsStatus, setCommitsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [commitsError, setCommitsError] = useState<string | null>(null);
+  const [commitReload, setCommitReload] = useState(0);
+
+  // 切换项目或保存结果同步时刷新草稿
+  useEffect(() => {
+    setDraft(note);
+    setSavingNote(false);
+  }, [projectId, note]);
+
+  // 切换项目时取消过期请求，避免提交记录竞态
+  useEffect(() => {
+    if (!projectPath) return;
+    let cancelled = false;
+    setCommits([]);
+    setCommitsStatus('loading');
+    setCommitsError(null);
+    getRecentCommits(projectPath, 12)
+      .then((list) => {
+        if (cancelled) return;
+        setCommits(list);
+        setCommitsStatus('ready');
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setCommitsError(err instanceof Error ? err.message : '读取失败，请稍后重试');
+        setCommitsStatus('error');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectPath, commitReload]);
+
   useEffect(() => {
     if (!item) return;
     const handleKey = (event: KeyboardEvent) => {
@@ -45,6 +110,25 @@ export function DetailDrawer({ item, rules, onClose, onReveal }: DetailDrawerPro
   const { project, assessment } = item;
   const meta = statusMeta(assessment.status);
   const { structure, git } = project;
+  const noteDirty = draft !== note;
+  const visibleTodos = project.todos.slice(0, 30);
+  const hiddenTodoCount = Math.max(0, project.todos.length - visibleTodos.length);
+
+  const handleSaveNote = async () => {
+    if (savingNote) return;
+    setSavingNote(true);
+    try {
+      await onSaveNote(project.id, draft);
+      onToast('备注已保存', 'success');
+    } catch (err) {
+      onToast(
+        `备注保存失败：${err instanceof Error ? err.message : '请稍后重试'}`,
+        'error',
+      );
+    } finally {
+      setSavingNote(false);
+    }
+  };
 
   return (
     <div className="drawer-layer">
@@ -256,14 +340,129 @@ export function DetailDrawer({ item, rules, onClose, onReveal }: DetailDrawerPro
             </div>
           </section>
 
-          <section className="drawer-placeholder">
-            <div className="drawer-placeholder__icon">
-              <IconInfo size={16} />
+          <section className="drawer-section">
+            <div className="drawer-section__head">
+              <h3 className="drawer-section__title">我的备注</h3>
+              <span className={`drawer-note__status ${noteDirty ? 'drawer-note__status--dirty' : 'drawer-note__status--saved'}`}>
+                {savingNote ? '保存中' : noteDirty ? '未保存' : '已保存'}
+              </span>
             </div>
-            <div>
-              <div className="drawer-placeholder__title">更多能力即将上线</div>
-              <div className="drawer-placeholder__text">提交记录 / TODO 跳转 / 备注将在 M3 接入</div>
+            <textarea
+              className="drawer-note__input"
+              rows={4}
+              value={draft}
+              disabled={savingNote}
+              placeholder="记录项目进度、下一步计划或注意事项…（Ctrl+Enter 保存）"
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                  event.preventDefault();
+                  void handleSaveNote();
+                }
+              }}
+            />
+            <div className="drawer-note__foot">
+              <span className="drawer-note__hint">Ctrl+Enter 保存 · 留空保存可清除备注</span>
+              <button
+                type="button"
+                className="btn btn--primary btn--sm"
+                disabled={savingNote}
+                onClick={() => void handleSaveNote()}
+              >
+                {savingNote ? <span className="spinner spinner--sm" /> : <IconCheck size={13} />}
+                {savingNote ? '保存中…' : '保存备注'}
+              </button>
             </div>
+          </section>
+
+          <section className="drawer-section">
+            <div className="drawer-section__head">
+              <h3 className="drawer-section__title">TODO / FIXME</h3>
+              <span className="drawer-section__hint num">{formatNumber(project.todo_count)} 处标记</span>
+            </div>
+            {visibleTodos.length === 0 ? (
+              <div className="drawer-empty-inline">未发现 TODO / FIXME 标记</div>
+            ) : (
+              <>
+                <ul className="drawer-todo-list">
+                  {visibleTodos.map((todo, index) => {
+                    const isFixme = todo.kind.toUpperCase().includes('FIXME');
+                    const location = `${toRelativePath(project.path, todo.file)}:${todo.line}`;
+                    return (
+                      <li key={`${todo.file}-${todo.line}-${todo.kind}-${index}`}>
+                        <button
+                          type="button"
+                          className="drawer-todo-row"
+                          title={`打开 ${location}`}
+                          onClick={() => onOpenTodo(project.path, todo.file, todo.line)}
+                        >
+                          <span className={`tag ${isFixme ? 'tag--fixme' : 'tag--todo'}`}>
+                            {todo.kind}
+                          </span>
+                          <span className="drawer-todo-row__body">
+                            <span className="drawer-todo-row__loc mono" title={location}>
+                              {location}
+                            </span>
+                            <span className="drawer-todo-row__content">{todo.content}</span>
+                          </span>
+                          <IconExternal size={12} className="drawer-todo-row__icon" />
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {hiddenTodoCount > 0 ? (
+                  <div className="drawer-list-more">另有 {formatNumber(hiddenTodoCount)} 条未显示</div>
+                ) : null}
+              </>
+            )}
+          </section>
+
+          <section className="drawer-section">
+            <div className="drawer-section__head">
+              <h3 className="drawer-section__title">最近提交</h3>
+              {commitsStatus === 'ready' && commits.length > 0 ? (
+                <span className="drawer-section__hint num">最近 {commits.length} 条</span>
+              ) : null}
+            </div>
+            {commitsStatus === 'loading' ? (
+              <div className="drawer-empty-inline drawer-empty-inline--loading">
+                <span className="spinner spinner--sm" /> 正在读取提交记录…
+              </div>
+            ) : commitsStatus === 'error' ? (
+              <div className="drawer-commit-error" role="alert">
+                <IconAlert size={14} />
+                <span>读取提交记录失败：{commitsError}</span>
+                <button
+                  type="button"
+                  className="btn btn--secondary btn--sm"
+                  onClick={() => setCommitReload((value) => value + 1)}
+                >
+                  重试
+                </button>
+              </div>
+            ) : commits.length === 0 ? (
+              <div className="drawer-empty-inline">
+                {git.is_repo ? '暂无提交记录（空仓库）' : '未检测到 Git 仓库，暂无提交记录'}
+              </div>
+            ) : (
+              <ul className="drawer-commit-list">
+                {commits.map((commit, index) => (
+                  <li className="drawer-commit" key={commit.full_hash || `${commit.hash}-${index}`}>
+                    <div className="drawer-commit__top">
+                      <span className="drawer-commit__hash mono" title={commit.full_hash || commit.hash}>
+                        {formatShortHash(commit.hash || commit.full_hash)}
+                      </span>
+                      <span className="drawer-commit__time" title={formatExactTime(commit.time)}>
+                        <IconClock size={11} /> {formatRelativeTime(commit.time)}
+                      </span>
+                    </div>
+                    <div className="drawer-commit__message">{commit.message}</div>
+                    <div className="drawer-commit__author">{commit.author}</div>
+                  </li>
+                ))}
+              </ul>
+            )}
           </section>
         </div>
       </aside>

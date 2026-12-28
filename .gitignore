@@ -5,3 +5,4 @@ src-tauri/gen/
 /cache/*
 !/cache/.gitkeep
 *.log
+/pnpm-workspace.yaml

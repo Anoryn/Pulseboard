@@ -2,12 +2,16 @@
 #![cfg(feature = "gui")]
 
 use pulseboard_core::core::db::Database;
-use pulseboard_core::core::model::{AppConfig, DashboardData, RuleConfig, ScanProgress};
+use pulseboard_core::core::git::recent_commits;
+use pulseboard_core::core::model::{
+    AppConfig, CommitItem, DashboardData, RuleConfig, ScanProgress,
+};
 use pulseboard_core::core::paths::{
     cache_dir, ensure_cache_dir, load_config, normalize_path, save_config, system_drive_warning,
 };
 use pulseboard_core::core::rules::{assess_all, load_rules, save_rules};
 use pulseboard_core::core::scanner::scan_with_progress;
+use std::path::{Component, Path};
 use tauri::{Emitter, WebviewWindowBuilder, Window};
 
 fn build_dashboard(
@@ -80,6 +84,10 @@ async fn scan_projects_cmd(window: Window, full: bool) -> Result<DashboardData, 
 
 #[tauri::command]
 fn update_config(config: AppConfig) -> Result<AppConfig, String> {
+    // Notes are authoritative in SQLite; never let a stale frontend config wipe them.
+    let db = Database::open_default().map_err(|e| e.to_string())?;
+    let mut config = config;
+    config.notes = db.load_notes().map_err(|e| e.to_string())?;
     save_config(&config).map_err(|e| e.to_string())?;
     Ok(config)
 }
@@ -115,6 +123,107 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn get_recent_commits(path: String, limit: Option<usize>) -> Result<Vec<CommitItem>, String> {
+    let target = Path::new(&path);
+    if !target.exists() {
+        return Err(format!("路径不存在: {}", path));
+    }
+    let limit = limit.unwrap_or(12).clamp(1, 50);
+    Ok(recent_commits(target, limit))
+}
+
+#[tauri::command]
+fn save_note(project_id: String, content: String) -> Result<(), String> {
+    if content.chars().count() > 20_000 {
+        return Err("备注内容不能超过 20000 个字符".to_string());
+    }
+    let db = Database::open_default().map_err(|e| e.to_string())?;
+    db.save_note(&project_id, &content)
+        .map_err(|e| e.to_string())?;
+    let mut config = load_config();
+    config.notes.insert(project_id, content);
+    save_config(&config).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_todo(project_path: String, file: String, line: usize) -> Result<(), String> {
+    let root = Path::new(&project_path);
+    if !root.is_dir() {
+        return Err(format!("项目目录不存在: {}", project_path));
+    }
+    let rel = Path::new(&file);
+    let safe_rel = !file.trim().is_empty()
+        && !file.contains("..")
+        && !file.contains(':')
+        && !rel.is_absolute()
+        && rel
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    if !safe_rel {
+        return Err(format!("非法的相对文件路径: {}", file));
+    }
+
+    let root_canon = std::fs::canonicalize(root).map_err(|e| format!("无法解析项目目录: {}", e))?;
+    let abs = std::fs::canonicalize(root_canon.join(rel))
+        .map_err(|e| format!("目标文件不存在或无法访问: {}", e))?;
+    if !abs.starts_with(&root_canon) || !abs.is_file() {
+        return Err(format!("目标文件不在项目目录内或不是文件: {}", file));
+    }
+    let abs_str = abs.to_string_lossy().into_owned();
+    let abs_clean = abs_str.strip_prefix(r"\\?\").unwrap_or(&abs_str);
+    let locator = format!("{}:{}", abs_clean, line);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if let Ok(editor) = std::env::var("PULSEBOARD_EDITOR") {
+            let editor = editor.trim();
+            if !editor.is_empty() {
+                let mut cmd = std::process::Command::new(editor);
+                cmd.arg(&locator).creation_flags(CREATE_NO_WINDOW);
+                if cmd.spawn().is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        for exe in ["code", "code.cmd"] {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("-g").arg(&locator).creation_flags(CREATE_NO_WINDOW);
+            if cmd.spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        std::process::Command::new("explorer")
+            .arg(format!("/select,\"{}\"", abs_clean))
+            .spawn()
+            .map_err(|e| format!("无法打开文件位置: {}", e))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(editor) = std::env::var("PULSEBOARD_EDITOR") {
+            let editor = editor.trim();
+            if !editor.is_empty() {
+                let mut cmd = std::process::Command::new(editor);
+                cmd.arg(&locator);
+                if cmd.spawn().is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let parent = abs.parent().unwrap_or(&root_canon);
+        std::process::Command::new("xdg-open")
+            .arg(parent)
+            .spawn()
+            .map_err(|e| format!("无法打开文件位置: {}", e))?;
+        Ok(())
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -137,7 +246,10 @@ fn main() {
             scan_projects_cmd,
             update_config,
             update_rules,
-            reveal_in_explorer
+            reveal_in_explorer,
+            get_recent_commits,
+            save_note,
+            open_todo
         ])
         .run(tauri::generate_context!())
         .expect("Pulseboard 启动失败");

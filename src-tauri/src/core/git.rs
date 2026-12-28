@@ -6,7 +6,7 @@
 //! silently degraded to default values; the scanned repository is never
 //! modified (no index refresh writes, no config writes, no git mutating verbs).
 
-use crate::core::model::GitInfo;
+use crate::core::model::{CommitItem, GitInfo};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -24,7 +24,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Stdout is drained on a dedicated thread (avoiding pipe-buffer deadlocks), and
 /// the main thread waits with `recv_timeout` so it can kill the child on timeout
 /// without busy-polling (which suffers from coarse Windows timer granularity).
-fn run_git(path: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn run_git(path: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(path)
@@ -262,6 +262,62 @@ pub fn collect_git(project_path: &Path) -> GitInfo {
     info
 }
 
+/// Parses `log -n <limit> --format=%H%x1f%h%x1f%an%x1f%ct%x1f%s` output.
+/// Returns an empty vec if any line is malformed, so callers never see partial data.
+fn parse_commits(text: &str) -> Vec<CommitItem> {
+    let mut items = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\x1f');
+        let full_hash = parts.next().unwrap_or("");
+        let hash = parts.next().unwrap_or("");
+        let author = parts.next().unwrap_or("");
+        let time = parts
+            .next()
+            .and_then(|s| s.trim_end_matches('\r').parse::<i64>().ok());
+        let message = parts.next();
+        let has_extra = parts.next().is_some();
+        let (Some(time), Some(message)) = (time, message) else {
+            return Vec::new();
+        };
+        if has_extra || full_hash.is_empty() || hash.is_empty() {
+            return Vec::new();
+        }
+        items.push(CommitItem {
+            hash: hash.to_string(),
+            full_hash: full_hash.to_string(),
+            message: message.to_string(),
+            author: author.to_string(),
+            time,
+        });
+    }
+    items
+}
+
+/// Returns the most recent commits (newest first) without modifying the repo.
+/// `limit` is clamped to `1..=50`; non-git dirs, empty repos and parse errors
+/// all degrade to an empty vec.
+pub fn recent_commits(project_path: &Path, limit: usize) -> Vec<CommitItem> {
+    let limit = limit.clamp(1, 50);
+    let limit_str = limit.to_string();
+    let format = "--format=%H%x1f%h%x1f%an%x1f%ct%x1f%s";
+
+    let out = match run_git(
+        project_path,
+        &["log", "-n", &limit_str, "--no-show-signature", format, "HEAD"],
+    ) {
+        Some(out) => out,
+        // Fallback for git versions lacking `--no-show-signature`.
+        None => match run_git(project_path, &["log", "-n", &limit_str, format, "HEAD"]) {
+            Some(out) => out,
+            None => return Vec::new(),
+        },
+    };
+    parse_commits(&out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,7 +327,7 @@ mod tests {
     use std::os::windows::process::CommandExt;
     use tempfile::{Builder, TempDir};
 
-    /// Creates a fixture repo under D:\Pulseboard\cache with local-only identity
+    /// Creates a fixture repo under E:\Anoryn\Pulseboard\cache with local-only identity
     /// so tests never depend on global git config.
     fn fixture_repo() -> TempDir {
         let cache = ensure_cache_dir().expect("cache dir");
@@ -476,5 +532,66 @@ mod tests {
 
         assert_eq!(before_bytes, fs::read(&index).unwrap());
         assert_eq!(before_mtime, fs::metadata(&index).unwrap().modified().unwrap());
+    }
+
+    fn commit_at(path: &Path, message: &str, timestamp: i64) {
+        let date = format!("@{} +0000", timestamp);
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(path)
+            .args(["commit", "-q", "--allow-empty", "-m", message])
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn recent_commits_returns_newest_first_with_fields() {
+        let dir = fixture_repo();
+        let base = 1_700_000_000;
+        for i in 0..4 {
+            commit_at(dir.path(), &format!("commit {}", i), base + i * 60);
+        }
+
+        let commits = recent_commits(dir.path(), 3);
+        assert_eq!(commits.len(), 3);
+        for (idx, expected) in (1..=3).rev().enumerate() {
+            let item = &commits[idx];
+            assert_eq!(item.message, format!("commit {}", expected));
+            assert_eq!(item.author, "Pulseboard Test");
+            assert_eq!(item.time, base + expected * 60);
+            assert_eq!(item.full_hash.len(), 40);
+            assert!(item.full_hash.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(item.full_hash.starts_with(&item.hash));
+            assert_eq!(
+                run_fixture_git(dir.path(), &["rev-parse", &item.hash]).trim(),
+                item.full_hash
+            );
+        }
+
+        // Limit is clamped to 1..=50.
+        assert_eq!(recent_commits(dir.path(), 0).len(), 1);
+        assert_eq!(recent_commits(dir.path(), 100).len(), 4);
+    }
+
+    #[test]
+    fn recent_commits_returns_empty_for_non_git_and_empty_repo() {
+        let non_git = cache_tempdir("pb-git-");
+        assert!(recent_commits(non_git.path(), 5).is_empty());
+
+        let empty = fixture_repo();
+        fs::write(empty.path().join("notes.txt"), "hello\n").unwrap();
+        assert!(recent_commits(empty.path(), 5).is_empty());
     }
 }

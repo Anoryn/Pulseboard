@@ -10,6 +10,14 @@ export interface TodoItem {
   content: string;
 }
 
+export interface CommitItem {
+  hash: string;
+  full_hash: string;
+  message: string;
+  author: string;
+  time: number;
+}
+
 export interface GitInfo {
   is_repo: boolean;
   branch: string | null;
@@ -152,6 +160,18 @@ export function updateRules(rules: RuleConfig): Promise<RuleConfig> {
 
 export function revealInExplorer(path: string): Promise<void> {
   return call<void>('reveal_in_explorer', { path });
+}
+
+export function getRecentCommits(path: string, limit?: number): Promise<CommitItem[]> {
+  return call<CommitItem[]>('get_recent_commits', limit === undefined ? { path } : { path, limit });
+}
+
+export function saveNote(projectId: string, content: string): Promise<void> {
+  return call<void>('save_note', { projectId, content });
+}
+
+export function openTodo(projectPath: string, file: string, line: number): Promise<void> {
+  return call<void>('open_todo', { projectPath, file, line });
 }
 
 export function onScanProgress(handler: (payload: ScanProgress) => void): Promise<UnlistenFn> {

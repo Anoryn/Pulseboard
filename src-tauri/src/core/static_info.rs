@@ -675,7 +675,7 @@ mod tests {
     use tempfile::Builder;
 
     fn fixture() -> tempfile::TempDir {
-        let cache = ensure_cache_dir().expect("cache dir under D:\\Pulseboard\\cache");
+        let cache = ensure_cache_dir().expect("cache dir under E:\\Anoryn\\Pulseboard\\cache");
         Builder::new()
             .prefix("pb-static-")
             .tempdir_in(cache)

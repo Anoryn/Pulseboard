@@ -3,7 +3,9 @@ import type { UnlistenFn } from '@tauri-apps/api/event';
 import {
   getDashboard,
   onScanProgress,
+  openTodo,
   revealInExplorer,
+  saveNote,
   scanProjects,
   updateConfig,
   updateRules,
@@ -171,6 +173,28 @@ export default function App() {
     [runScan, showToast],
   );
 
+  const handleSaveNote = useCallback(async (projectId: string, content: string) => {
+    await saveNote(projectId, content);
+    setData((prev) => {
+      if (!prev) return prev;
+      const notes = { ...prev.config.notes };
+      if (content) notes[projectId] = content;
+      else delete notes[projectId];
+      return { ...prev, config: { ...prev.config, notes } };
+    });
+  }, []);
+
+  const handleOpenTodo = useCallback(
+    async (projectPath: string, file: string, line: number) => {
+      try {
+        await openTodo(projectPath, file, line);
+      } catch (err) {
+        showToast(`无法打开 TODO 位置：${errorMessage(err)}`, 'error');
+      }
+    },
+    [showToast],
+  );
+
   const handleOpenProject = useCallback((item: DashboardProject) => {
     setSelectedId(item.project.id);
   }, []);
@@ -269,8 +293,12 @@ export default function App() {
       <DetailDrawer
         item={selectedProject}
         rules={data.rules}
+        note={selectedId ? (data.config.notes[selectedId] ?? '') : ''}
         onClose={handleCloseDrawer}
         onReveal={(path) => void runReveal(path)}
+        onSaveNote={handleSaveNote}
+        onOpenTodo={(projectPath, file, line) => void handleOpenTodo(projectPath, file, line)}
+        onToast={showToast}
       />
 
       {toast ? (

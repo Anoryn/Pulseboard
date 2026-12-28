@@ -26,6 +26,20 @@ pub struct GitInfo {
     pub head_hash: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitItem {
+    /// Short (abbreviated) commit hash.
+    pub hash: String,
+    /// Full 40-character commit hash.
+    pub full_hash: String,
+    /// Commit subject line.
+    pub message: String,
+    /// Author name.
+    pub author: String,
+    /// Unix timestamp (seconds) of the commit.
+    pub time: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StructureInfo {
     /// Languages sorted by source file count descending.

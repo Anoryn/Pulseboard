@@ -307,7 +307,7 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::{Builder, TempDir};
 
-    /// Create an isolated `rules.json` path under `D:\Pulseboard\cache`
+    /// Create an isolated `rules.json` path under `E:\Anoryn\Pulseboard\cache`
     /// without mutating process-wide environment variables.
     struct TempRulesFile {
         _dir: TempDir,
@@ -332,7 +332,7 @@ mod tests {
         ProjectInfo {
             id: name.to_string(),
             name: name.to_string(),
-            path: format!("D:/Pulseboard/{}", name),
+            path: format!("E:/Anoryn/Pulseboard/{}", name),
             markers: vec![],
             git: GitInfo::default(),
             todos: vec![],

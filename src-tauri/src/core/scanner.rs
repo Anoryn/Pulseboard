@@ -9,7 +9,8 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type CacheMap = HashMap<String, ProjectInfo>;
 
@@ -120,18 +121,34 @@ where
     let now = chrono::Utc::now().timestamp();
     let done = AtomicUsize::new(0);
     let total = discovered.len();
+    // Cap collect-phase IPC emissions to ~1 per 40ms on large roots; always
+    // emit the first and the final (current == total) progress event.
+    const PROGRESS_INTERVAL: Duration = Duration::from_millis(40);
+    let last_emit: Mutex<Option<Instant>> = Mutex::new(None);
     let mut projects: Vec<ProjectInfo> = discovered
         .par_iter()
         .map(|d| {
             let info = build_project(d, cache, incremental, now);
             if let Some(cb) = on_progress {
                 let current = done.fetch_add(1, Ordering::Relaxed) + 1;
-                cb(ScanProgress {
-                    phase: "collect".into(),
-                    current,
-                    total,
-                    message: format!("正在采集 {}（{}/{}）", info.name, current, total),
-                });
+                let should_emit = {
+                    let mut last = last_emit.lock().unwrap_or_else(|e| e.into_inner());
+                    let due = last.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL);
+                    if current == 1 || current == total || due {
+                        *last = Some(Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_emit {
+                    cb(ScanProgress {
+                        phase: "collect".into(),
+                        current,
+                        total,
+                        message: format!("正在采集 {}（{}/{}）", info.name, current, total),
+                    });
+                }
             }
             info
         })
@@ -204,32 +221,38 @@ struct QuickSignature {
 }
 
 /// Metadata-only walk used by incremental refresh (no file contents are read).
+/// Uses `std::fs::read_dir` directly: on Windows `DirEntry::metadata()` is
+/// backed by the directory enumeration data, so skipping WalkDir's per-file
+/// `PathBuf` construction avoids a large allocation overhead on big trees.
 fn quick_signature(path: &Path) -> QuickSignature {
     let mut sig = QuickSignature {
         file_count: 0,
         total_bytes: 0,
         max_mtime: 0,
     };
-    let walker = walkdir::WalkDir::new(path)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let name = e.file_name().to_string_lossy();
-            !is_noise_dir(&name)
-        });
-    for entry in walker.flatten() {
-        if !entry.file_type().is_file() {
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
-        }
-        sig.file_count += 1;
-        if let Ok(meta) = entry.metadata() {
-            sig.total_bytes += meta.len();
-            if let Ok(modified) = meta.modified() {
-                if let Ok(ts) = modified.duration_since(std::time::UNIX_EPOCH) {
-                    sig.max_mtime = sig.max_mtime.max(ts.as_secs() as i64);
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                let name = entry.file_name();
+                if !is_noise_dir(&name.to_string_lossy()) {
+                    stack.push(entry.path());
+                }
+            } else if ft.is_file() {
+                sig.file_count += 1;
+                if let Ok(meta) = entry.metadata() {
+                    sig.total_bytes += meta.len();
+                    if let Ok(modified) = meta.modified() {
+                        if let Ok(ts) = modified.duration_since(std::time::UNIX_EPOCH) {
+                            sig.max_mtime = sig.max_mtime.max(ts.as_secs() as i64);
+                        }
+                    }
                 }
             }
         }
@@ -274,7 +297,26 @@ fn save_cache(projects: &[ProjectInfo]) {
         .iter()
         .map(|p| (p.id.clone(), p.clone()))
         .collect();
-    if let Ok(text) = serde_json::to_string(&map) {
-        let _ = std::fs::write(scan_cache_path(), text);
+    let Ok(text) = serde_json::to_string(&map) else {
+        return;
+    };
+    let path = scan_cache_path();
+    // Skip rewriting when nothing changed (common on incremental scans).
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(text.as_str()) {
+        return;
+    }
+    // Write atomically in the cache dir so an interrupted write never leaves
+    // a truncated `scan_cache.json` behind.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("json.tmp-{}-{}", std::process::id(), nanos));
+    if std::fs::write(&tmp, &text).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }

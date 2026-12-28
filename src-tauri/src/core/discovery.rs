@@ -3,36 +3,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-/// Directories that never contain discoverable projects.
-const NOISE_DIRS: &[&str] = &[
-    "node_modules",
-    ".git",
-    "vendor",
-    "dist",
-    "build",
-    "target",
-    "out",
-    "bin",
-    "obj",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".next",
-    ".nuxt",
-    "coverage",
-    ".cache",
-    ".idea",
-    ".vscode",
-    "AppData",
-    ".tox",
-    ".mypy_cache",
-    ".pytest_cache",
-    "Pods",
-    "DerivedData",
-    "cmake-build-debug",
-    "cmake-build-release",
-];
-
 /// Exact project marker names (recorded in canonical form).
 const EXACT_MARKERS: &[&str] = &[
     ".git",
@@ -60,11 +30,42 @@ const EXACT_MARKERS: &[&str] = &[
 /// README variants, matched case-insensitively.
 const README_MARKERS: &[&str] = &["README", "README.md", "README.rst", "README.txt"];
 
+/// Lowercased, sorted `NOISE_DIRS` (dot-prefixed names are handled above).
+const NOISE_DIRS_LOWER: &[&str] = &[
+    "__pycache__",
+    "appdata",
+    "bin",
+    "build",
+    "cmake-build-debug",
+    "cmake-build-release",
+    "coverage",
+    "deriveddata",
+    "dist",
+    "node_modules",
+    "obj",
+    "out",
+    "pods",
+    "target",
+    "vendor",
+    "venv",
+];
+
 pub(crate) fn is_noise_dir(name: &str) -> bool {
-    name.starts_with('.')
-        || NOISE_DIRS
-            .iter()
-            .any(|noise| noise.eq_ignore_ascii_case(name))
+    if name.starts_with('.') {
+        return true;
+    }
+    // All noise names are <= 19 ASCII bytes; compare on the stack with binary
+    // search instead of allocating a String + 26 case-insensitive comparisons.
+    let bytes = name.as_bytes();
+    if bytes.len() > 32 {
+        return false;
+    }
+    let mut buf = [0u8; 32];
+    for (dst, &src) in buf.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..bytes.len()]).unwrap_or(name);
+    NOISE_DIRS_LOWER.binary_search(&lower).is_ok()
 }
 
 /// Canonical absolute path without the Windows `\\?\` verbatim prefix.
@@ -90,6 +91,21 @@ fn canonical_path(path: &Path) -> PathBuf {
 /// Case-insensitive, slash-normalized key for dedup and deterministic sorting.
 fn key(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+/// Same normalized key as `key()`, but without `canonicalize` (no syscall).
+/// Used for ignore-path prechecks against canonical WalkDir roots.
+fn normalized_key(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let cleaned: PathBuf = abs.components().collect();
+    let text = cleaned.to_string_lossy();
+    key(Path::new(text.strip_prefix(r"\\?\").unwrap_or(&text)))
 }
 
 fn is_at_or_inside(path_key: &str, ancestor_key: &str) -> bool {
@@ -143,11 +159,22 @@ fn detect_markers(dir: &Path) -> Vec<String> {
 /// The outermost project wins, results are deduplicated by canonical path and
 /// sorted deterministically.
 pub fn discover_projects(roots: &[String], ignores: &IgnoreConfig) -> Vec<DiscoveredProject> {
-    let ignored_paths: HashSet<String> = ignores
-        .paths
-        .iter()
-        .filter(|p| !p.trim().is_empty())
-        .map(|p| key(&canonical_path(Path::new(p))))
+    // Precompute both normalized and canonical keys once per ignored path.
+    // WalkDir roots are already canonicalized, so canonicalizing a path only
+    // changes its case (already lowercased by `key`) for non-symlink entries;
+    // the normalized-key check therefore suffices with zero per-directory
+    // syscalls in the common case. Only ignore paths whose canonical form
+    // differs (e.g. `..`, symlinks, 8.3 short names) need a canonical fallback.
+    let mut ignored_normalized: HashSet<String> = HashSet::new();
+    let mut ignored_canonical: HashSet<String> = HashSet::new();
+    for p in ignores.paths.iter().filter(|p| !p.trim().is_empty()) {
+        let path = Path::new(p);
+        ignored_normalized.insert(normalized_key(path));
+        ignored_canonical.insert(key(&canonical_path(path)));
+    }
+    let ignored_canonical_only: HashSet<String> = ignored_canonical
+        .difference(&ignored_normalized)
+        .cloned()
         .collect();
     let ignored_names: HashSet<String> = ignores
         .names
@@ -181,7 +208,7 @@ pub fn discover_projects(roots: &[String], ignores: &IgnoreConfig) -> Vec<Discov
 
     for root in root_dirs {
         let root_key = key(&root);
-        if ignored_paths.contains(&root_key) {
+        if ignored_canonical.contains(&root_key) || ignored_normalized.contains(&root_key) {
             continue;
         }
         if let Some(name) = root.file_name().and_then(|n| n.to_str()) {
@@ -212,10 +239,12 @@ pub fn discover_projects(roots: &[String], ignores: &IgnoreConfig) -> Vec<Discov
                     Some(name) => name,
                     None => continue,
                 };
+                let dir_key = key(dir);
                 if is_noise_dir(name)
                     || ignored_names.contains(&name.to_lowercase())
-                    || (!ignored_paths.is_empty()
-                        && ignored_paths.contains(&key(&canonical_path(dir))))
+                    || ignored_normalized.contains(&dir_key)
+                    || (!ignored_canonical_only.is_empty()
+                        && ignored_canonical_only.contains(&key(&canonical_path(dir))))
                 {
                     it.skip_current_dir();
                     continue;
@@ -371,6 +400,27 @@ mod tests {
             names: vec!["sandbox".to_string(), "blocked_parent".to_string()],
         };
         let projects = discover_projects(&[s(base)], &ignores);
+        assert_eq!(projects.len(), 1);
+        assert_eq!(s(&projects[0].path), s(&keep));
+    }
+
+    #[test]
+    fn ignores_paths_with_dotdot_and_mixed_case() {
+        let tmp = temp_root();
+        let base = tmp.path();
+        let keep = make_dir(base, "keep");
+        make_file(&keep, "Cargo.toml");
+        let skip = make_dir(base, "skip/nested");
+        make_file(&skip, "package.json");
+
+        let weird = format!("{}/skip/../SKIP/nested/", s(base));
+        let projects = discover_projects(
+            &[s(base)],
+            &IgnoreConfig {
+                paths: vec![weird],
+                names: vec![],
+            },
+        );
         assert_eq!(projects.len(), 1);
         assert_eq!(s(&projects[0].path), s(&keep));
     }

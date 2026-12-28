@@ -4,7 +4,7 @@
 use pulseboard_core::core::db::Database;
 use pulseboard_core::core::git::recent_commits;
 use pulseboard_core::core::model::{
-    AppConfig, CommitItem, DashboardData, RuleConfig, ScanProgress,
+    AppConfig, CommitItem, DashboardData, DashboardProject, RuleConfig, ScanProgress,
 };
 use pulseboard_core::core::paths::{
     cache_dir, ensure_cache_dir, load_config, normalize_path, save_config, system_drive_warning,
@@ -100,19 +100,27 @@ fn spawn_editor(command_line: &str, locator: &str) -> bool {
     cmd.spawn().is_ok()
 }
 
+/// `assessed` lets a scan command reuse projects already assessed in this
+/// invocation instead of reloading the SQLite snapshot and assessing twice.
 fn build_dashboard(
+    db: &Database,
     last_scan_at: Option<i64>,
     scan_duration_ms: u64,
     incremental: bool,
+    assessed: Option<Vec<DashboardProject>>,
 ) -> Result<DashboardData, String> {
     let rules = load_rules();
-    let db = Database::open_default().map_err(|e| e.to_string())?;
     let mut config = load_config();
     // SQLite is authoritative for notes; config.json is a synced mirror.
     config.notes = db.load_notes().map_err(|e| e.to_string())?;
-    let snapshot = db.load_snapshot().map_err(|e| e.to_string())?;
-    let raw_projects: Vec<_> = snapshot.into_iter().map(|d| d.project).collect();
-    let projects = assess_all(&raw_projects, &rules, chrono::Utc::now().timestamp());
+    let projects = match assessed {
+        Some(projects) => projects,
+        None => {
+            let snapshot = db.load_snapshot().map_err(|e| e.to_string())?;
+            let raw_projects: Vec<_> = snapshot.into_iter().map(|d| d.project).collect();
+            assess_all(&raw_projects, &rules, chrono::Utc::now().timestamp())
+        }
+    };
     let mut warnings = Vec::new();
     if let Some(w) = system_drive_warning() {
         warnings.push(w);
@@ -133,7 +141,7 @@ fn build_dashboard(
 fn get_dashboard() -> Result<DashboardData, String> {
     let db = Database::open_default().map_err(|e| e.to_string())?;
     let last_scan_at = db.last_scan_at().map_err(|e| e.to_string())?;
-    build_dashboard(last_scan_at, 0, true)
+    build_dashboard(&db, last_scan_at, 0, true, None)
 }
 
 #[tauri::command]
@@ -164,7 +172,13 @@ async fn scan_projects_cmd(window: Window, full: bool) -> Result<DashboardData, 
                 result.duration_ms
             ),
         });
-        build_dashboard(Some(now), result.duration_ms, result.incremental)
+        build_dashboard(
+            &db,
+            Some(now),
+            result.duration_ms,
+            result.incremental,
+            Some(assessed),
+        )
     })
     .await
     .map_err(|e| format!("扫描任务执行失败: {}", e))?

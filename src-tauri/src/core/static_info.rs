@@ -21,36 +21,6 @@ const MAX_DEPENDENCIES: usize = 60;
 const MAX_TECH_STACK: usize = 6;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
-/// Directories skipped during traversal (mirrors `core::discovery`).
-const SKIP_DIRS: &[&str] = &[
-    "node_modules",
-    ".git",
-    "vendor",
-    "dist",
-    "build",
-    "target",
-    "out",
-    "bin",
-    "obj",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".next",
-    ".nuxt",
-    "coverage",
-    ".cache",
-    ".idea",
-    ".vscode",
-    "appdata",
-    ".tox",
-    ".mypy_cache",
-    ".pytest_cache",
-    "pods",
-    "deriveddata",
-    "cmake-build-debug",
-    "cmake-build-release",
-];
-
 const TEST_DIRS: &[&str] = &["tests", "test", "__tests__", "spec"];
 
 const LOCK_FILES: &[&str] = &[
@@ -74,49 +44,41 @@ const TEXT_EXTENSIONS: &[&str] = &[
 
 /// Source-code extensions mapped to display language names (config/data/doc
 /// formats are deliberately excluded from `languages`).
-const LANGUAGES: &[(&str, &str)] = &[
-    ("rs", "Rust"),
-    ("ts", "TypeScript"),
-    ("tsx", "TypeScript"),
-    ("js", "JavaScript"),
-    ("jsx", "JavaScript"),
-    ("mjs", "JavaScript"),
-    ("cjs", "JavaScript"),
-    ("py", "Python"),
-    ("go", "Go"),
-    ("java", "Java"),
-    ("kt", "Kotlin"),
-    ("c", "C"),
-    ("cc", "C++"),
-    ("cpp", "C++"),
-    ("h", "C++"),
-    ("hpp", "C++"),
-    ("cs", "C#"),
-    ("rb", "Ruby"),
-    ("php", "PHP"),
-    ("swift", "Swift"),
-    ("vue", "Vue"),
-    ("svelte", "Svelte"),
-    ("html", "HTML"),
-    ("css", "CSS"),
-    ("scss", "CSS"),
-    ("less", "CSS"),
-    ("sql", "SQL"),
-    ("sh", "Shell"),
-    ("ps1", "Shell"),
-    ("bat", "Shell"),
-    ("lua", "Lua"),
-    ("zig", "Zig"),
-    ("dart", "Dart"),
-    ("ex", "Elixir"),
-    ("exs", "Elixir"),
-    ("erl", "Erlang"),
-    ("hs", "Haskell"),
-    ("clj", "Clojure"),
-    ("r", "R"),
-    ("m", "Objective-C"),
-    ("mm", "Objective-C"),
-];
+/// Direct match avoids a linear scan of the table for every file.
+fn language_of(ext: &str) -> Option<&'static str> {
+    let lang = match ext {
+        "rs" => "Rust",
+        "ts" | "tsx" => "TypeScript",
+        "js" | "jsx" | "mjs" | "cjs" => "JavaScript",
+        "py" => "Python",
+        "go" => "Go",
+        "java" => "Java",
+        "kt" => "Kotlin",
+        "c" => "C",
+        "cc" | "cpp" | "h" | "hpp" => "C++",
+        "cs" => "C#",
+        "rb" => "Ruby",
+        "php" => "PHP",
+        "swift" => "Swift",
+        "vue" => "Vue",
+        "svelte" => "Svelte",
+        "html" => "HTML",
+        "css" | "scss" | "less" => "CSS",
+        "sql" => "SQL",
+        "sh" | "ps1" | "bat" => "Shell",
+        "lua" => "Lua",
+        "zig" => "Zig",
+        "dart" => "Dart",
+        "ex" | "exs" => "Elixir",
+        "erl" => "Erlang",
+        "hs" => "Haskell",
+        "clj" => "Clojure",
+        "r" => "R",
+        "m" | "mm" => "Objective-C",
+        _ => return None,
+    };
+    Some(lang)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StaticScan {
@@ -132,25 +94,21 @@ fn todo_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\b(TODO|FIXME|HACK)\b").expect("valid TODO regex"))
 }
 
-fn ext_of(name: &str) -> String {
-    match Path::new(name).extension().and_then(|e| e.to_str()) {
-        Some(ext) => ext.to_ascii_lowercase(),
-        None if name.eq_ignore_ascii_case("dockerfile") => "dockerfile".to_string(),
-        None => String::new(),
+/// Extension of an already-lowercased file name, borrowed (no allocation).
+fn ext_of_lower(lower: &str) -> &str {
+    match Path::new(lower).extension().and_then(|e| e.to_str()) {
+        Some(ext) => ext,
+        None if lower == "dockerfile" => "dockerfile",
+        None => "",
     }
 }
 
-fn is_lock_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    LOCK_FILES.contains(&lower.as_str())
-}
-
-fn is_text_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".min.js") || lower.ends_with(".min.css") || is_lock_file(&lower) {
+/// `lower` must already be lowercase (as produced by the walker loop).
+fn is_text_file(lower: &str) -> bool {
+    if lower.ends_with(".min.js") || lower.ends_with(".min.css") || LOCK_FILES.contains(&lower) {
         return false;
     }
-    TEXT_EXTENSIONS.contains(&ext_of(&lower).as_str())
+    TEXT_EXTENSIONS.contains(&ext_of_lower(lower))
 }
 
 fn relative_slash(path: &Path, root: &Path) -> String {
@@ -166,9 +124,37 @@ fn should_skip_dir(entry: &DirEntry) -> bool {
     if name.starts_with('.') {
         return true;
     }
-    let lower = name.to_ascii_lowercase();
-    SKIP_DIRS.contains(&lower.as_str())
+    let bytes = name.as_bytes();
+    if bytes.len() > 32 {
+        return false;
+    }
+    let mut buf = [0u8; 32];
+    for (dst, &src) in buf.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..bytes.len()]).unwrap_or(&name);
+    SKIP_DIRS_LOWER.binary_search(&lower).is_ok()
 }
+
+/// Lowercased, sorted `SKIP_DIRS` (dot-prefixed names are handled above).
+const SKIP_DIRS_LOWER: &[&str] = &[
+    "__pycache__",
+    "appdata",
+    "bin",
+    "build",
+    "cmake-build-debug",
+    "cmake-build-release",
+    "coverage",
+    "deriveddata",
+    "dist",
+    "node_modules",
+    "obj",
+    "out",
+    "pods",
+    "target",
+    "vendor",
+    "venv",
+];
 
 fn mtime_secs(meta: &fs::Metadata) -> Option<i64> {
     meta.modified()
@@ -177,9 +163,14 @@ fn mtime_secs(meta: &fs::Metadata) -> Option<i64> {
         .map(|d| d.as_secs() as i64)
 }
 
-fn read_limited(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    if meta.len() > MAX_MANIFEST_BYTES {
+/// `known_len` is the size from the directory walker, when available for a
+/// regular file; `None` falls back to `fs::metadata` (also follows symlinks).
+fn read_limited(path: &Path, known_len: Option<u64>) -> Option<String> {
+    let len = match known_len {
+        Some(len) => len,
+        None => fs::metadata(path).ok()?.len(),
+    };
+    if len > MAX_MANIFEST_BYTES {
         return None;
     }
     let bytes = fs::read(path).ok()?;
@@ -196,22 +187,59 @@ fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-fn extract_todos(path: &Path, rel: &str, todos: &mut Vec<TodoItem>) {
+/// Byte-level prefilter for `(?i)\b(TODO|FIXME|HACK)\b`.
+/// No non-ASCII code point simple-case-folds onto any ASCII letter in these
+/// keywords, so every regex match must contain an ASCII `todo`/`fixme`/`hack`
+/// substring (ignoring case). False positives are harmless: the regex still
+/// decides exact word boundaries and the matched kind; false negatives are
+/// impossible.
+fn has_todo_keyword(bytes: &[u8]) -> bool {
+    for (i, &b) in bytes.iter().enumerate() {
+        match b.to_ascii_lowercase() {
+            b't' if bytes
+                .get(i..i + 4)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"todo")) =>
+            {
+                return true
+            }
+            b'f' if bytes
+                .get(i..i + 5)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"fixme")) =>
+            {
+                return true
+            }
+            b'h' if bytes
+                .get(i..i + 4)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"hack")) =>
+            {
+                return true
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn extract_todos(path: &Path, project_root: &Path, todos: &mut Vec<TodoItem>) {
     if todos.len() >= MAX_TODOS {
         return;
     }
     let Ok(bytes) = fs::read(path) else {
         return;
     };
-    if bytes.contains(&0) {
+    if bytes.contains(&0) || !has_todo_keyword(&bytes) {
         return;
     }
     let text = String::from_utf8_lossy(&bytes);
     let re = todo_re();
+    let mut rel: Option<String> = None;
     for (idx, line) in text.lines().enumerate() {
         if let Some(caps) = re.captures(line) {
+            let file = rel
+                .get_or_insert_with(|| relative_slash(path, project_root))
+                .clone();
             todos.push(TodoItem {
-                file: rel.to_string(),
+                file,
                 line: idx + 1,
                 kind: caps[1].to_ascii_uppercase(),
                 content: truncate_chars(line.trim(), MAX_TODO_LINE_CHARS),
@@ -401,27 +429,47 @@ fn parse_go_mod(text: &str, deps: &mut BTreeSet<String>) {
     }
 }
 
-fn parse_root_dependencies(files: &HashMap<String, String>) -> BTreeSet<String> {
-    let mut deps = BTreeSet::new();
-    if let Some(text) = files.get("package.json") {
-        parse_package_json(text, &mut deps);
-    }
-    if let Some(text) = files.get("cargo.toml") {
-        parse_cargo_toml(text, &mut deps);
-    }
-    if let Some(text) = files.get("pyproject.toml") {
-        parse_pyproject_toml(text, &mut deps);
-    }
-    if let Some(text) = files.get("requirements.txt") {
-        parse_requirements(text, &mut deps);
-    }
-    if let Some(text) = files.get("go.mod") {
-        parse_go_mod(text, &mut deps);
-    }
-    deps
+/// Parsed root manifests shared by dependency extraction and tech detection,
+/// so each manifest is read and parsed only once.
+struct ParsedManifests {
+    deps: BTreeSet<String>,
+    npm_names: HashSet<String>,
+    py_names: HashSet<String>,
 }
 
-fn detect_tech_stack(root: &Path, files: &HashMap<String, String>) -> Vec<String> {
+fn parse_manifests(files: &HashMap<String, String>) -> ParsedManifests {
+    let mut parsed = ParsedManifests {
+        deps: BTreeSet::new(),
+        npm_names: HashSet::new(),
+        py_names: HashSet::new(),
+    };
+    if let Some(text) = files.get("package.json") {
+        parsed.npm_names = parse_package_json(text, &mut parsed.deps);
+    }
+    if let Some(text) = files.get("cargo.toml") {
+        parse_cargo_toml(text, &mut parsed.deps);
+    }
+    if let Some(text) = files.get("pyproject.toml") {
+        parsed
+            .py_names
+            .extend(parse_pyproject_toml(text, &mut parsed.deps));
+    }
+    if let Some(text) = files.get("requirements.txt") {
+        parsed
+            .py_names
+            .extend(parse_requirements(text, &mut parsed.deps));
+    }
+    if let Some(text) = files.get("go.mod") {
+        parse_go_mod(text, &mut parsed.deps);
+    }
+    parsed
+}
+
+fn detect_tech_stack(
+    root: &Path,
+    files: &HashMap<String, String>,
+    manifests: &ParsedManifests,
+) -> Vec<String> {
     let mut stack: Vec<String> = Vec::new();
     let mut push = |name: &str| {
         if !stack.iter().any(|s| s == name) {
@@ -429,10 +477,7 @@ fn detect_tech_stack(root: &Path, files: &HashMap<String, String>) -> Vec<String
         }
     };
 
-    let mut npm_names: HashSet<String> = HashSet::new();
-    if let Some(text) = files.get("package.json") {
-        npm_names = parse_package_json(text, &mut BTreeSet::new());
-    }
+    let npm_names = &manifests.npm_names;
     // Primary application frameworks first, then ecosystems, infra, tooling.
     for (marker, label) in [
         ("react", "React"),
@@ -458,13 +503,7 @@ fn detect_tech_stack(root: &Path, files: &HashMap<String, String>) -> Vec<String
         }
     }
 
-    let mut py_names: HashSet<String> = HashSet::new();
-    if let Some(text) = files.get("pyproject.toml") {
-        py_names.extend(parse_pyproject_toml(text, &mut BTreeSet::new()));
-    }
-    if let Some(text) = files.get("requirements.txt") {
-        py_names.extend(parse_requirements(text, &mut BTreeSet::new()));
-    }
+    let py_names = &manifests.py_names;
     for (marker, label) in [
         ("django", "Django"),
         ("flask", "Flask"),
@@ -544,7 +583,15 @@ fn read_root_files(root: &Path) -> (HashMap<String, String>, bool) {
         ) || lower.starts_with("jest.config.")
             || lower.starts_with("vitest.config.")
         {
-            if let Some(text) = read_limited(&entry.path()) {
+            // Reuse the directory entry's size for regular files to avoid a
+            // second metadata syscall; symlinks pass None so fs::metadata
+            // still resolves the target as before.
+            let known_len = entry
+                .metadata()
+                .ok()
+                .filter(|m| !m.file_type().is_symlink())
+                .map(|m| m.len());
+            if let Some(text) = read_limited(&entry.path(), known_len) {
                 files.insert(lower, text);
             }
         }
@@ -568,7 +615,7 @@ pub fn scan_static(project_path: &Path) -> StaticScan {
 
     for entry in walker.flatten() {
         let ft = entry.file_type();
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry.file_name().to_string_lossy();
         let lower = name.to_ascii_lowercase();
 
         if ft.is_dir() {
@@ -604,8 +651,8 @@ pub fn scan_static(project_path: &Path) -> StaticScan {
             has_tests = true;
         }
 
-        let ext = ext_of(&lower);
-        if let Some((_, lang)) = LANGUAGES.iter().find(|(e, _)| *e == ext) {
+        let ext = ext_of_lower(&lower);
+        if let Some(lang) = language_of(ext) {
             *lang_counts.entry(lang).or_insert(0) += 1;
         }
 
@@ -613,27 +660,18 @@ pub fn scan_static(project_path: &Path) -> StaticScan {
             && meta.len() <= MAX_TODO_FILE_BYTES
             && is_text_file(&lower)
         {
-            let rel = relative_slash(entry.path(), project_path);
-            extract_todos(entry.path(), &rel, &mut todos);
+            extract_todos(entry.path(), project_path, &mut todos);
         }
     }
 
-    let (root_files, mut has_readme) = read_root_files(project_path);
+    // `read_root_files` detects README case-insensitively (e.g. "ReadMe.MD").
+    let (root_files, has_readme) = read_root_files(project_path);
     if root_files.contains_key("pytest.ini")
         || root_files.keys().any(|k| {
             k.starts_with("jest.config.") || k.starts_with("vitest.config.")
         })
     {
         has_tests = true;
-    }
-    // README may also exist with mixed case such as "ReadMe.MD".
-    if !has_readme {
-        if let Ok(entries) = fs::read_dir(project_path) {
-            has_readme = entries.flatten().any(|e| {
-                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-                n.starts_with("readme") && e.file_type().map(|t| t.is_file()).unwrap_or(false)
-            });
-        }
     }
 
     let mut lang_vec: Vec<(&str, usize)> = lang_counts.into_iter().collect();
@@ -644,11 +682,13 @@ pub fn scan_static(project_path: &Path) -> StaticScan {
         .map(|(lang, _)| lang.to_string())
         .collect();
 
-    let dependencies: Vec<String> = parse_root_dependencies(&root_files)
+    let manifests = parse_manifests(&root_files);
+    let tech_stack = detect_tech_stack(project_path, &root_files, &manifests);
+    let dependencies: Vec<String> = manifests
+        .deps
         .into_iter()
         .take(MAX_DEPENDENCIES)
         .collect();
-    let tech_stack = detect_tech_stack(project_path, &root_files);
 
     StaticScan {
         todos,
@@ -850,6 +890,45 @@ mod tests {
                 scan.structure.tech_stack
             );
         }
+    }
+
+    #[test]
+    fn byte_prefilter_matches_regex_on_boundaries_and_unicode_folds() {
+        let cases: &[(&str, bool)] = &[
+            ("// TODO: clean", true),
+            ("// tOdO: clean", true),
+            ("fixme\n", true),
+            ("hack", true),
+            ("TODO_LIST", false),
+            ("NOTTODO", false),
+            ("todos", false),
+            ("hacked", false),
+            ("prefix FIXME", true),
+            ("// no keywords here", false),
+            ("中文注释 nothing", false),
+            ("// F\u{0130}XME", false), // U+0130 does not simple-fold to 'i'
+            ("// HA\u{212A}", false),   // U+212A does not simple-fold to 'k'
+            ("// 中文注释 TODO", true),
+        ];
+        let re = todo_re();
+        for (text, expected) in cases {
+            assert_eq!(re.is_match(text), *expected, "{text:?}");
+            // Prefilter may have false positives (word boundaries are checked
+            // by the regex), but must never miss a real match.
+            assert!(
+                !re.is_match(text) || has_todo_keyword(text.as_bytes()),
+                "prefilter missed a regex match: {text:?}"
+            );
+        }
+        // Pure ASCII text with no keyword substring skips the regex entirely.
+        assert!(!has_todo_keyword(b"// regular source code\n"));
+    }
+
+    #[test]
+    fn detects_mixed_case_readme() {
+        let dir = fixture();
+        write_file(dir.path(), "ReadMe.MD", "# Hi\n", 1_600_000_000);
+        assert!(scan_static(dir.path()).structure.has_readme);
     }
 
     #[test]

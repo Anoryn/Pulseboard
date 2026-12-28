@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import {
   getDashboard,
@@ -17,11 +17,24 @@ import {
 } from './lib/api';
 import { IconAlert, IconArrowRight, IconCheck, IconRefresh, PulseMark } from './lib/icons';
 import { Dashboard } from './components/Dashboard';
-import { DetailDrawer } from './components/DetailDrawer';
-import { RulesSettings } from './components/RulesSettings';
-import { Settings } from './components/Settings';
 import { Sidebar, type NavKey } from './components/Sidebar';
 import { WarningBanner } from './components/WarningBanner';
+
+const Settings = lazy(() =>
+  import('./components/Settings').then((mod) => ({ default: mod.Settings })),
+);
+const RulesSettings = lazy(() =>
+  import('./components/RulesSettings').then((mod) => ({ default: mod.RulesSettings })),
+);
+const DetailDrawer = lazy(() =>
+  import('./components/DetailDrawer').then((mod) => ({ default: memo(mod.DetailDrawer) })),
+);
+
+const MemoDashboard = memo(Dashboard);
+const MemoSidebar = memo(Sidebar);
+const MemoWarningBanner = memo(WarningBanner);
+
+const EMPTY_WARNINGS: string[] = [];
 
 type ToastKind = 'success' | 'error';
 interface ToastState {
@@ -211,6 +224,17 @@ export default function App() {
   }, []);
 
   const handleCloseDrawer = useCallback(() => setSelectedId(null), []);
+  const handleToggleAutoRefresh = useCallback(() => setAutoRefresh((prev) => !prev), []);
+  const handleRefresh = useCallback(() => {
+    void runScan(false);
+  }, [runScan]);
+  const handleReveal = useCallback(
+    (path: string) => {
+      void runReveal(path);
+    },
+    [runReveal],
+  );
+  const handleDismissBanner = useCallback(() => setBannerDismissed(true), []);
 
   // 项目被移除时清理选中态，避免重新出现后抽屉自动弹出
   useEffect(() => {
@@ -219,7 +243,7 @@ export default function App() {
     }
   }, [data, selectedId]);
 
-  const warnings = data?.warnings ?? [];
+  const warnings = data?.warnings ?? EMPTY_WARNINGS;
   const selectedProject =
     data?.projects.find((item) => item.project.id === selectedId) ?? null;
 
@@ -262,7 +286,7 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <Sidebar
+      <MemoSidebar
         active={activeNav}
         onNavigate={setActiveNav}
         cacheDir={data.cache_dir}
@@ -271,54 +295,58 @@ export default function App() {
 
       <main className="main-area">
         {warnings.length > 0 && !bannerDismissed ? (
-          <WarningBanner warnings={warnings} onDismiss={() => setBannerDismissed(true)} />
+          <MemoWarningBanner warnings={warnings} onDismiss={handleDismissBanner} />
         ) : null}
 
         {error ? (
           <div className="inline-error inline-error--page" role="alert">
             <IconAlert size={16} />
             <span>扫描失败：{error}</span>
-            <button type="button" className="btn btn--secondary btn--sm" onClick={() => void runScan(false)}>
+            <button type="button" className="btn btn--secondary btn--sm" onClick={handleRefresh}>
               重试
             </button>
           </div>
         ) : null}
 
-        {activeNav === 'overview' ? (
-          <Dashboard
-            data={data}
-            scanning={scanning}
-            progress={progress}
-            autoRefresh={autoRefresh}
-            onToggleAutoRefresh={() => setAutoRefresh((prev) => !prev)}
-            onRefresh={() => void runScan(false)}
-            onNavigate={setActiveNav}
-            onOpenProject={handleOpenProject}
-            onReveal={(path) => void runReveal(path)}
-          />
-        ) : activeNav === 'roots' ? (
-          <Settings
-            data={data}
-            warnings={warnings}
-            onSaveConfig={handleSaveConfig}
-            onReveal={(path) => void runReveal(path)}
-          />
-        ) : (
-          <RulesSettings rules={data.rules} onSaveRules={handleSaveRules} />
-        )}
+        <Suspense fallback={<div className="spinner" />}>
+          {activeNav === 'overview' ? (
+            <MemoDashboard
+              data={data}
+              scanning={scanning}
+              progress={progress}
+              autoRefresh={autoRefresh}
+              onToggleAutoRefresh={handleToggleAutoRefresh}
+              onRefresh={handleRefresh}
+              onNavigate={setActiveNav}
+              onOpenProject={handleOpenProject}
+              onReveal={handleReveal}
+            />
+          ) : activeNav === 'roots' ? (
+            <Settings
+              data={data}
+              warnings={warnings}
+              onSaveConfig={handleSaveConfig}
+              onReveal={handleReveal}
+            />
+          ) : (
+            <RulesSettings rules={data.rules} onSaveRules={handleSaveRules} />
+          )}
+        </Suspense>
       </main>
 
-      <DetailDrawer
-        key={selectedId ?? 'closed'}
-        item={selectedProject}
-        rules={data.rules}
-        note={selectedId ? (data.config.notes[selectedId] ?? '') : ''}
-        onClose={handleCloseDrawer}
-        onReveal={(path) => void runReveal(path)}
-        onSaveNote={handleSaveNote}
-        onOpenTodo={(projectPath, file, line) => void handleOpenTodo(projectPath, file, line)}
-        onToast={showToast}
-      />
+      <Suspense fallback={null}>
+        <DetailDrawer
+          key={selectedId ?? 'closed'}
+          item={selectedProject}
+          rules={data.rules}
+          note={selectedId ? (data.config.notes[selectedId] ?? '') : ''}
+          onClose={handleCloseDrawer}
+          onReveal={handleReveal}
+          onSaveNote={handleSaveNote}
+          onOpenTodo={handleOpenTodo}
+          onToast={showToast}
+        />
+      </Suspense>
 
       {toast ? (
         <div className={`toast toast--${toast.kind}`} role="status">

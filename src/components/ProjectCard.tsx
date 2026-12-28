@@ -1,4 +1,4 @@
-import type { KeyboardEvent } from 'react';
+import { memo, type KeyboardEvent } from 'react';
 import type { DashboardProject, RuleConfig } from '../lib/api';
 import { formatNumber, formatRelativeTime } from '../lib/format';
 import { statusMeta } from '../lib/status';
@@ -25,7 +25,12 @@ interface ProjectCardProps {
 
 const MAX_TAGS = 4;
 
-export function ProjectCard({ item, rules, onOpen, onReveal }: ProjectCardProps) {
+export const ProjectCard = memo(function ProjectCard({
+  item,
+  rules,
+  onOpen,
+  onReveal,
+}: ProjectCardProps) {
   const { project, assessment } = item;
   const meta = statusMeta(assessment.status);
   const seen = new Set<string>();
@@ -156,4 +161,4 @@ export function ProjectCard({ item, rules, onOpen, onReveal }: ProjectCardProps)
       </div>
     </article>
   );
-}
+});

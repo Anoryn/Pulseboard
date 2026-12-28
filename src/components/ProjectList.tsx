@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type { DashboardProject, RuleConfig } from '../lib/api';
 import { formatNumber, formatRelativeTime } from '../lib/format';
 import { IconExternal, IconFolderOpen } from '../lib/icons';
@@ -10,7 +11,12 @@ interface ProjectListProps {
   onReveal: (path: string) => void;
 }
 
-export function ProjectList({ items, rules, onOpen, onReveal }: ProjectListProps) {
+export const ProjectList = memo(function ProjectList({
+  items,
+  rules,
+  onOpen,
+  onReveal,
+}: ProjectListProps) {
   return (
     <div className="project-table-wrap">
       <table className="project-table">
@@ -123,4 +129,4 @@ export function ProjectList({ items, rules, onOpen, onReveal }: ProjectListProps
       </table>
     </div>
   );
-}
+});

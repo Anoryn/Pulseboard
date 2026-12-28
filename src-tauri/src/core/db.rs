@@ -1,6 +1,6 @@
 #![cfg(feature = "gui")]
 
-use super::model::{DashboardProject, ProjectAssessment, ProjectInfo, ProjectStatus};
+use super::model::{DashboardProject, ProjectAssessment, ProjectInfo, ProjectStatus, TodoItem};
 use super::paths::{db_path, ensure_cache_dir};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -214,6 +214,19 @@ impl Database {
                 project: decode_json(&project)?,
                 assessment: decode_json(&assessment)?,
             })
+        }))
+    }
+
+    /// Never mix the preview with a newer scan or an older truncated snapshot.
+    pub fn load_todos(
+        &self,
+        id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<Vec<TodoItem>>, DbError> {
+        Ok(self.load_project(id)?.and_then(|item| {
+            let project = item.project;
+            (project.fingerprint == fingerprint && project.todos.len() == project.todo_count)
+                .then_some(project.todos)
         }))
     }
 
@@ -457,6 +470,26 @@ mod tests {
         conn.save_dashboard(&[]).unwrap();
         assert!(conn.load_project("sample").unwrap().is_none());
         assert!(conn.load_note("sample").unwrap().is_some());
+    }
+
+    #[test]
+    fn full_todo_list_requires_a_matching_complete_snapshot() {
+        let db = TempDb::new("todos");
+        let conn = Database::open(&db.path).unwrap();
+        let mut project = sample_project("a", "sample", 1_700_000_000);
+        project.todos.resize(300, project.todos[0].clone());
+        project.todos[299].line = 987;
+        project.todo_count = 300;
+        conn.save_snapshot(std::slice::from_ref(&project), &[])
+            .unwrap();
+        let todos = conn.load_todos("a", "fp-123").unwrap().unwrap();
+        assert_eq!(todos.len(), 300);
+        assert_eq!(todos[299].line, 987);
+        assert!(conn.load_todos("a", "previous").unwrap().is_none());
+        assert!(conn.load_todos("other", "fp-123").unwrap().is_none());
+        project.todos.truncate(30);
+        conn.save_snapshot(&[project], &[]).unwrap();
+        assert!(conn.load_todos("a", "fp-123").unwrap().is_none());
     }
 
     #[test]

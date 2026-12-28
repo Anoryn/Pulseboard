@@ -28,6 +28,7 @@ import {
 } from '../lib/icons';
 import { statusMeta } from '../lib/status';
 import { StatusBadge } from './StatusBadge';
+import { ProjectTodos } from './ProjectTodos';
 
 interface DetailDrawerProps {
   item: DashboardProject;
@@ -40,16 +41,6 @@ interface DetailDrawerProps {
   onOpenTodo: (projectPath: string, file: string, line: number) => void;
   onNavigateAi: () => void;
   onToast: (message: string, kind?: 'success' | 'error') => void;
-}
-
-function toRelativePath(projectPath: string, file: string): string {
-  const normalizedFile = file.replace(/\\/g, '/');
-  const normalizedRoot = projectPath.replace(/\\/g, '/').replace(/\/+$/, '');
-  const prefix = `${normalizedRoot.toLowerCase()}/`;
-  if (normalizedFile.toLowerCase().startsWith(prefix)) {
-    return normalizedFile.slice(prefix.length);
-  }
-  return file;
 }
 
 export function DetailDrawer({
@@ -76,18 +67,20 @@ export function DetailDrawer({
   const [commitsError, setCommitsError] = useState<string | null>(null);
   const [commitReload, setCommitReload] = useState(0);
   const [analysis, setAnalysis] = useState<AiAnalysis | null>(null);
-  const [analyzing, setAnalyzing] = useState(false);
+  const [phase, setPhase] = useState<'idle' | 'running' | 'stopping' | 'stopped'>('idle');
+  const [partial, setPartial] = useState('');
+  const analyzing = phase === 'running' || phase === 'stopping';
   const [analysisError, setAnalysisError] = useState<string | null>(null);
-  const analysisSeqRef = useRef(0);
+  const active = useRef<ReturnType<typeof aiAnalyzeProject> | null>(null);
+  const stopping = useRef(false);
 
-  // 切换项目或卸载时取消过期的 AI 洞察请求并重置状态
-  useEffect(() => {
-    setAnalysis(null);
-    setAnalyzing(false);
-    setAnalysisError(null);
-    return () => {
-      analysisSeqRef.current += 1;
-    };
+  // The drawer is keyed by project. Detach before cancelling to ignore late messages.
+  useEffect(() => () => {
+    const job = active.current;
+    active.current = null;
+    if (job && !stopping.current) {
+      void job.cancel().catch((err) => console.warn('关闭详情时未能取消本地分析', err));
+    }
   }, [projectId]);
 
   // 切换项目或保存结果同步时刷新草稿
@@ -136,8 +129,19 @@ export function DetailDrawer({
   const meta = statusMeta(assessment.status);
   const { structure, git } = project;
   const noteDirty = draft !== note;
-  const visibleTodos = project.todos.slice(0, 30);
-  const hiddenTodoCount = Math.max(0, project.todo_count - visibleTodos.length);
+
+  function analysisButtonLabel() {
+    if (phase === 'stopping') return '正在停止…';
+    if (analyzing) return '停止生成';
+    if (!aiEnabled) return '设置本地 AI';
+    return analysis || phase === 'stopped' || analysisError ? '重新生成' : 'AI 洞察';
+  }
+
+  function progressLabel() {
+    if (phase === 'stopped') return partial ? '已停止 · 以下为未完成的内容' : '已停止生成';
+    if (phase === 'stopping') return '正在停止…';
+    return partial ? '正在生成…' : '正在调用本地模型…（首次启动可能需数十秒）';
+  }
 
   const handleSaveNote = async () => {
     if (savingNote) return;
@@ -155,25 +159,47 @@ export function DetailDrawer({
     }
   };
 
+  const stopAnalysis = async () => {
+    const job = active.current;
+    if (!job || stopping.current) return;
+    stopping.current = true;
+    setPhase('stopping');
+    try {
+      await job.cancel();
+    } catch {
+      if (active.current !== job) return;
+      stopping.current = false;
+      setPhase('running');
+      onToast('未能停止生成，请重试', 'error');
+    }
+  };
+
   const handleAnalyze = async () => {
-    if (!aiEnabled || analyzing) return;
-    const seq = ++analysisSeqRef.current;
-    const targetId = item.project.id;
-    setAnalyzing(true);
+    if (!aiEnabled || active.current) return;
+    stopping.current = false;
+    setPhase('running');
     setAnalysis(null);
     setAnalysisError(null);
+    setPartial('');
+    const job = aiAnalyzeProject(projectId, (delta) => {
+      if (active.current === job && !stopping.current) setPartial((prev) => prev + delta);
+    });
+    active.current = job;
     try {
-      const result = await aiAnalyzeProject(targetId);
-      if (seq !== analysisSeqRef.current) return;
+      const result = await job.result;
+      if (active.current !== job || stopping.current) return;
       setAnalysis(result);
       onToast('AI 洞察已生成', 'success');
     } catch (err) {
-      if (seq !== analysisSeqRef.current) return;
+      if (active.current !== job || stopping.current) return;
       const text = err instanceof Error ? err.message : '本地模型调用失败，请检查本地 AI 设置';
       setAnalysisError(text);
       onToast(`AI 洞察失败：${text}`, 'error');
     } finally {
-      if (seq === analysisSeqRef.current) setAnalyzing(false);
+      if (active.current === job) {
+        active.current = null;
+        setPhase(stopping.current ? 'stopped' : 'idle');
+      }
     }
   };
 
@@ -234,17 +260,20 @@ export function DetailDrawer({
               <button
                 type="button"
                 className="btn btn--secondary btn--sm"
-                disabled={analyzing}
-                onClick={aiEnabled ? () => void handleAnalyze() : onNavigateAi}
+                disabled={phase === 'stopping'}
+                onClick={analyzing ? stopAnalysis : aiEnabled ? handleAnalyze : onNavigateAi}
               >
-                {analyzing ? <span className="spinner spinner--sm" /> : <IconSpark size={13} />}
-                {analyzing ? '分析中…' : aiEnabled ? 'AI 洞察' : '设置本地 AI'}
+                {analyzing ? <IconX size={13} /> : <IconSpark size={13} />}
+                {analysisButtonLabel()}
               </button>
             </div>
-            {analyzing ? (
-              <div className="ai-insight ai-insight--loading">
-                <span className="spinner spinner--sm" />
-                <span>正在调用本地模型…（首次启动可能需数十秒）</span>
+            {analyzing || phase === 'stopped' ? (
+              <div className="ai-insight">
+                <div className="ai-insight__meta" role="status">
+                  {analyzing && <span className="spinner spinner--sm" />}
+                  {progressLabel()}
+                </div>
+                {partial && <div className="ai-insight__summary">{partial}</div>}
               </div>
             ) : analysisError ? (
               <div className="ai-insight ai-insight--error" role="alert">
@@ -281,7 +310,7 @@ export function DetailDrawer({
 
           <div className="drawer-stats">
             <div className="drawer-stat">
-              <span className="drawer-stat__label">TODO / FIXME</span>
+              <span className="drawer-stat__label">待办标记</span>
               <strong className="drawer-stat__value num">{formatNumber(project.todo_count)}</strong>
             </div>
             <div className="drawer-stat">
@@ -474,48 +503,7 @@ export function DetailDrawer({
             </div>
           </section>
 
-          <section className="drawer-section">
-            <div className="drawer-section__head">
-              <h3 className="drawer-section__title">TODO / FIXME</h3>
-              <span className="drawer-section__hint num">{formatNumber(project.todo_count)} 处标记</span>
-            </div>
-            {visibleTodos.length === 0 ? (
-              <div className="drawer-empty-inline">未发现 TODO / FIXME 标记</div>
-            ) : (
-              <>
-                <ul className="drawer-todo-list">
-                  {visibleTodos.map((todo, index) => {
-                    const isFixme = todo.kind.toUpperCase().includes('FIXME');
-                    const location = `${toRelativePath(project.path, todo.file)}:${todo.line}`;
-                    return (
-                      <li key={`${todo.file}-${todo.line}-${todo.kind}-${index}`}>
-                        <button
-                          type="button"
-                          className="drawer-todo-row"
-                          title={`打开 ${location}`}
-                          onClick={() => onOpenTodo(project.path, todo.file, todo.line)}
-                        >
-                          <span className={`tag ${isFixme ? 'tag--fixme' : 'tag--todo'}`}>
-                            {todo.kind}
-                          </span>
-                          <span className="drawer-todo-row__body">
-                            <span className="drawer-todo-row__loc mono" title={location}>
-                              {location}
-                            </span>
-                            <span className="drawer-todo-row__content">{todo.content}</span>
-                          </span>
-                          <IconExternal size={12} className="drawer-todo-row__icon" />
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-                {hiddenTodoCount > 0 ? (
-                  <div className="drawer-list-more">另有 {formatNumber(hiddenTodoCount)} 条未显示</div>
-                ) : null}
-              </>
-            )}
-          </section>
+          <ProjectTodos key={project.fingerprint} project={project} onOpenTodo={onOpenTodo} />
 
           <section className="drawer-section">
             <div className="drawer-section__head">

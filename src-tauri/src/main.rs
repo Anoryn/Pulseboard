@@ -2,7 +2,8 @@
 #![cfg(feature = "gui")]
 
 use pulseboard_core::core::ai::{
-    ai_status, analyze_project, cleanup_on_exit, ensure_server, stop_server, validate_config,
+    ai_status, cleanup_on_exit, ensure_server, stop_server, stream_project, validate_config,
+    AnalysisControl,
 };
 use pulseboard_core::core::db::Database;
 use pulseboard_core::core::git::recent_commits;
@@ -16,7 +17,10 @@ use pulseboard_core::core::paths::{
 };
 use pulseboard_core::core::rules::{assess_owned, load_rules, save_rules};
 use pulseboard_core::core::scanner::scan_with_progress;
+use pulseboard_core::TodoItem;
 use std::path::{Component, Path};
+use std::sync::{Arc, Mutex};
+use tauri::ipc::Channel;
 use tauri::{Emitter, WebviewWindowBuilder, Window};
 use tauri_plugin_dialog::DialogExt;
 
@@ -261,6 +265,21 @@ async fn pick_project_folder(window: Window) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+async fn get_project_todos(
+    project_id: String,
+    fingerprint: String,
+) -> Result<Vec<TodoItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = Database::open_default().map_err(|e| e.to_string())?;
+        db.load_todos(&project_id, &fingerprint)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "项目快照已变化或不完整，请刷新后重试".to_string())
+    })
+    .await
+    .map_err(|e| format!("读取待办失败：{e}"))?
+}
+
+#[tauri::command]
 async fn get_recent_commits(path: String, limit: Option<usize>) -> Result<Vec<CommitItem>, String> {
     let target = Path::new(&path);
     if !target.exists() {
@@ -411,19 +430,60 @@ fn update_ai_config(ai: AiConfig) -> Result<AiConfig, String> {
     Ok(ai)
 }
 
+// The local server has one generation slot. Bind cancellation to the exact
+// channel, so a late close from the previous drawer cannot stop a new request.
+#[derive(Default)]
+struct ActiveAnalysis(Mutex<Option<(u32, Arc<AnalysisControl>)>>);
+
+impl ActiveAnalysis {
+    fn register(&self, id: u32) -> Result<Arc<AnalysisControl>, String> {
+        let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if active.is_some() {
+            return Err("模型正在分析中，请稍后重试".into());
+        }
+        let control = Arc::new(AnalysisControl::default());
+        *active = Some((id, Arc::clone(&control)));
+        Ok(control)
+    }
+
+    fn cancel(&self, id: u32) -> bool {
+        let active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, control)) = active.as_ref().filter(|(key, _)| *key == id) {
+            control.cancel();
+            return true;
+        }
+        false
+    }
+}
+
 #[tauri::command]
-#[allow(non_snake_case)]
-async fn ai_analyze_project(projectId: String) -> Result<AiAnalysis, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+fn cancel_ai_analysis(request_id: u32, active: tauri::State<'_, ActiveAnalysis>) -> bool {
+    active.cancel(request_id)
+}
+
+#[tauri::command]
+async fn ai_analyze_project(
+    project_id: String,
+    on_delta: Channel<String>,
+    active: tauri::State<'_, ActiveAnalysis>,
+) -> Result<AiAnalysis, String> {
+    let control = active.register(on_delta.id())?;
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let config = load_config().ai;
-        analyze_project(&config, &projectId)
+        stream_project(&config, &project_id, &control, |delta| {
+            on_delta
+                .send(delta.to_owned())
+                .map_err(|e| format!("无法更新 AI 洞察：{e}"))
+        })
     })
-    .await
-    .map_err(|e| format!("AI 分析任务执行失败: {}", e))?
+    .await;
+    active.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    result.map_err(|e| format!("AI 分析任务执行失败: {e}"))?
 }
 
 fn main() {
     tauri::Builder::default()
+        .manage(ActiveAnalysis::default())
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(|_window, event| {
             if let tauri::WindowEvent::Destroyed = event {
@@ -452,6 +512,7 @@ fn main() {
             update_rules,
             reveal_in_explorer,
             get_recent_commits,
+            get_project_todos,
             pick_project_folder,
             save_note,
             open_todo,
@@ -459,7 +520,8 @@ fn main() {
             start_ai_model,
             stop_ai_model,
             update_ai_config,
-            ai_analyze_project
+            ai_analyze_project,
+            cancel_ai_analysis
         ])
         .run(tauri::generate_context!())
         .expect("Pulseboard 启动失败");
@@ -467,7 +529,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::split_command_line;
+    use super::{split_command_line, ActiveAnalysis};
+
+    #[test]
+    fn stale_cancel_does_not_target_another_analysis() {
+        let active = ActiveAnalysis::default();
+        assert!(!active.cancel(1));
+        let _current = active.register(u32::MAX).unwrap();
+        assert!(active.register(2).is_err());
+        assert!(!active.cancel(1));
+        assert!(active.cancel(u32::MAX));
+    }
 
     #[test]
     fn split_command_line_handles_quotes_and_args() {

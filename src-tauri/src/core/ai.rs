@@ -5,10 +5,10 @@ use super::model::{AiAnalysis, AiConfig, AiModelInfo, AiStatus, ProjectAssessmen
 use super::paths::{ensure_cache_dir, load_config};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,6 +31,67 @@ const MAX_MODELS: usize = 60;
 const MAX_SCAN_DEPTH: usize = 2;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTTP_METADATA: u64 = 64 * 1024;
+
+mod stream;
+use stream::{ChatStream, OnDelta, MAX_SUMMARY_CHARS};
+
+/// One handle per analysis. Interrupt a blocked socket without stopping the server.
+#[derive(Default)]
+pub struct AnalysisControl {
+    cancelled: AtomicBool,
+    connection: Mutex<Option<TcpStream>>,
+}
+
+impl AnalysisControl {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, AtomicOrdering::Release);
+        let socket = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(socket) = socket.as_ref() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.cancelled.load(AtomicOrdering::Acquire) {
+            return Err("本地分析已取消".into());
+        }
+        Ok(())
+    }
+
+    fn attach(&self, socket: &TcpStream) -> Result<(), String> {
+        let mut connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+        self.check()?;
+        *connection = Some(
+            socket
+                .try_clone()
+                .map_err(|e| format!("无法监听分析连接: {e}"))?,
+        );
+        Ok(())
+    }
+}
+
+// On Windows, shutdown on a cloned socket does not always wake an already
+// pending read. Poll cancellation while keeping the normal inactivity timeout.
+struct AnalysisReader<'a> {
+    socket: TcpStream,
+    control: &'a AnalysisControl,
+}
+
+impl Read for AnalysisReader<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::{Error, ErrorKind};
+        let start = Instant::now();
+        loop {
+            self.control.check().map_err(Error::other)?;
+            match self.socket.read(bytes) {
+                Err(err)
+                    if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+                        && start.elapsed() < CHAT_TIMEOUT => {}
+                result => return result,
+            }
+        }
+    }
+}
 
 struct ManagedServer {
     child: Child,
@@ -335,19 +396,22 @@ fn spawn_hidden(program: &Path, args: &[String], log_path: &Path) -> std::io::Re
 }
 
 /// Minimal HTTP/1.1 client over loopback TCP; no external crates required.
-fn http_request(
+fn send_request(
     port: u16,
     method: &str,
     path: &str,
-    extra_headers: &[(&str, &str)],
     body: Option<&[u8]>,
     timeout: Duration,
-) -> Result<(u16, String), String> {
+    control: Option<&AnalysisControl>,
+) -> Result<TcpStream, String> {
     let addr: SocketAddr = format!("{}:{}", LLAMA_HOST, port)
         .parse()
         .map_err(|_| format!("无效的本地端口: {}", port))?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("无法连接本地模型服务 {}:{}: {}", LLAMA_HOST, port, e))?;
+    if let Some(control) = control {
+        control.attach(&stream)?;
+    }
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -355,13 +419,8 @@ fn http_request(
         "{} {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n",
         method, path, LLAMA_HOST, port
     );
-    for (key, value) in extra_headers {
-        request.push_str(key);
-        request.push_str(": ");
-        request.push_str(value);
-        request.push_str("\r\n");
-    }
     if let Some(payload) = body {
+        request.push_str("Content-Type: application/json\r\n");
         request.push_str(&format!("Content-Length: {}\r\n", payload.len()));
     }
     request.push_str("\r\n");
@@ -377,10 +436,15 @@ fn http_request(
         .flush()
         .map_err(|e| format!("刷新本地模型请求失败: {}", e))?;
 
-    read_http_response(BufReader::new(&mut stream))
+    Ok(stream)
 }
 
-fn read_http_response(source: impl BufRead) -> Result<(u16, String), String> {
+/// Return the raw body for health checks and errors. For chat, return the
+/// assembled summary and forward each visible delta as soon as it arrives.
+fn read_http_response(
+    source: impl BufRead,
+    mut on_delta: Option<&mut OnDelta<'_>>,
+) -> Result<(u16, String), String> {
     // A user-configured port might belong to an unrelated local application.
     // Bound both the wire data and allocations before trusting reported sizes.
     let mut reader = source.take(MAX_HTTP_METADATA + MAX_RESPONSE_BYTES as u64);
@@ -400,6 +464,7 @@ fn read_http_response(source: impl BufRead) -> Result<(u16, String), String> {
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut event_stream = false;
     loop {
         let mut line = String::new();
         if reader
@@ -419,6 +484,11 @@ fn read_http_response(source: impl BufRead) -> Result<(u16, String), String> {
         if let Some((key, value)) = line.split_once(':') {
             if key.eq_ignore_ascii_case("content-length") {
                 content_length = value.trim().parse().ok();
+            } else if key.eq_ignore_ascii_case("content-type") {
+                event_stream = value
+                    .split(';')
+                    .next()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
             } else if key.eq_ignore_ascii_case("transfer-encoding")
                 && value.to_ascii_lowercase().contains("chunked")
             {
@@ -427,9 +497,15 @@ fn read_http_response(source: impl BufRead) -> Result<(u16, String), String> {
         }
     }
 
+    if !(200..300).contains(&status) {
+        on_delta = None;
+    }
+    let mut events = ChatStream::default();
     let mut bytes = Vec::new();
-    if chunked {
-        loop {
+    let mut buffer = [0u8; 8192];
+    let mut received = 0usize;
+    loop {
+        let length = if chunked {
             let mut line = String::new();
             reader
                 .read_line(&mut line)
@@ -440,51 +516,73 @@ fn read_http_response(source: impl BufRead) -> Result<(u16, String), String> {
             if size == 0 {
                 break;
             }
-            if size > MAX_RESPONSE_BYTES - bytes.len() {
+            Some(size)
+        } else {
+            content_length
+        };
+        if length.is_some_and(|len| len > MAX_RESPONSE_BYTES - received) {
+            return Err(oversized.into());
+        }
+        let mut remaining = length.unwrap_or(MAX_RESPONSE_BYTES + 1);
+        // A single HTTP chunk may contain many events. Never wait for its end
+        // or for a full buffer before forwarding partial output.
+        while remaining > 0 {
+            let limit = remaining.min(buffer.len());
+            let n = reader
+                .read(&mut buffer[..limit])
+                .map_err(|e| format!("读取本地模型响应体失败: {e}"))?;
+            if n == 0 {
+                if length.is_some() {
+                    return Err("本地模型响应体不完整".into());
+                }
+                break;
+            }
+            received += n;
+            if received > MAX_RESPONSE_BYTES {
                 return Err(oversized.into());
             }
-            let start = bytes.len();
-            bytes.resize(start + size, 0);
-            reader
-                .read_exact(&mut bytes[start..])
-                .map_err(|e| format!("读取分块响应内容失败: {}", e))?;
-            let mut crlf = [0u8; 2];
-            reader
-                .read_exact(&mut crlf)
-                .map_err(|e| format!("读取分块响应分隔符失败: {}", e))?;
-            if &crlf != b"\r\n" {
-                return Err("本地模型返回了无效的分块分隔符".into());
+            remaining -= n;
+            if let (true, Some(send)) = (event_stream, on_delta.as_deref_mut()) {
+                events.push(&buffer[..n], send)?;
+                if events.done() {
+                    return Ok((status, events.finish()?));
+                }
+            } else {
+                bytes.extend_from_slice(&buffer[..n]);
             }
         }
-    } else if let Some(len) = content_length {
-        if len > MAX_RESPONSE_BYTES {
-            return Err(oversized.into());
+        if !chunked {
+            break;
         }
-        bytes.resize(len, 0);
+        let mut crlf = [0u8; 2];
         reader
-            .read_exact(&mut bytes)
-            .map_err(|e| format!("读取本地模型响应体失败: {}", e))?;
-    } else {
-        reader
-            .take(MAX_RESPONSE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("读取本地模型响应体失败: {}", e))?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return Err(oversized.into());
+            .read_exact(&mut crlf)
+            .map_err(|e| format!("读取分块响应分隔符失败: {e}"))?;
+        if &crlf != b"\r\n" {
+            return Err("本地模型返回了无效的分块分隔符".into());
         }
     }
-    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+    let body = String::from_utf8_lossy(&bytes);
+    let content = match on_delta {
+        Some(_) if event_stream => events.finish()?,
+        // Some compatible servers ignore stream=true and return a single JSON response.
+        Some(_) => parse_chat_content(&body)?,
+        None => body.into_owned(),
+    };
+    Ok((status, content))
 }
 
 fn health_ok(port: u16) -> bool {
-    http_request(port, "GET", "/health", &[], None, HEALTH_TIMEOUT).is_ok_and(|(status, body)| {
-        status == 200
-            && serde_json::from_str::<Value>(&body).is_ok_and(|v| {
-                v["status"]
-                    .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("ok"))
-            })
-    })
+    send_request(port, "GET", "/health", None, HEALTH_TIMEOUT, None)
+        .and_then(|socket| read_http_response(BufReader::new(socket), None))
+        .is_ok_and(|(status, body)| {
+            status == 200
+                && serde_json::from_str::<Value>(&body).is_ok_and(|v| {
+                    v["status"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("ok"))
+                })
+        })
 }
 
 /// Inspect discovered executables, GGUF files, and local server status.
@@ -511,17 +609,27 @@ pub fn ai_status(config: &AiConfig) -> AiStatus {
 /// Never kills a pre-existing external server.
 pub fn ensure_server(config: &AiConfig) -> Result<AiStatus, String> {
     let _busy = begin_request(config)?;
-    let status = start_or_reuse(config, STOP_GENERATION.load(AtomicOrdering::Acquire))?;
+    let status = start_or_reuse(
+        config,
+        STOP_GENERATION.load(AtomicOrdering::Acquire),
+        &AnalysisControl::default(),
+    )?;
     mark_used(config.port);
     Ok(status)
 }
 
-fn start_or_reuse(config: &AiConfig, generation: usize) -> Result<AiStatus, String> {
+fn start_or_reuse(
+    config: &AiConfig,
+    generation: usize,
+    control: &AnalysisControl,
+) -> Result<AiStatus, String> {
+    control.check()?;
     if port_open(config.port) || managed_on_port(config.port) {
         let mut status = ai_status(config);
         if status.running && !status.ready && port_open(config.port) {
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline && !status.ready {
+                control.check()?;
                 thread::sleep(POLL_INTERVAL);
                 status.ready = health_ok(config.port);
             }
@@ -586,6 +694,7 @@ fn start_or_reuse(config: &AiConfig, generation: usize) -> Result<AiStatus, Stri
         config.n_gpu_layers.to_string(),
     ]);
     let mut managed = lock_managed();
+    control.check()?;
     if STOP_GENERATION.load(AtomicOrdering::Acquire) != generation {
         return Err("本地模型启动已取消".into());
     }
@@ -605,6 +714,13 @@ fn start_or_reuse(config: &AiConfig, generation: usize) -> Result<AiStatus, Stri
 
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
+        if let Err(cancelled) = control.check() {
+            let mut managed = lock_managed();
+            if managed.as_ref().is_some_and(|s| s.child.id() == pid) {
+                kill_managed(managed.take());
+            }
+            return Err(cancelled);
+        }
         if health_ok(config.port) {
             if !managed_on_port(config.port) {
                 return Err("本地模型启动已取消".into());
@@ -787,7 +903,7 @@ fn build_prompt(
     prompt
 }
 
-fn chat_request_body(system: &str, user: &str) -> String {
+fn chat_request_body(system: &str, user: &str, stream: bool) -> String {
     json!({
         "model": ALIAS,
         "messages": [
@@ -797,7 +913,7 @@ fn chat_request_body(system: &str, user: &str) -> String {
         "temperature": 0.3,
         "chat_template_kwargs": { "enable_thinking": false },
         "max_tokens": 320,
-        "stream": false
+        "stream": stream
     })
     .to_string()
 }
@@ -813,7 +929,7 @@ fn parse_chat_content(body: &str) -> Result<String, String> {
         .and_then(|message| message.get("content"))
         .and_then(Value::as_str)
         .ok_or_else(|| "本地模型响应缺少 choices[0].message.content".to_string())?;
-    let summary: String = content.trim().chars().take(3000).collect();
+    let summary: String = content.trim().chars().take(MAX_SUMMARY_CHARS).collect();
     if summary.is_empty() {
         return Err("本地模型返回了空内容".to_string());
     }
@@ -822,33 +938,74 @@ fn parse_chat_content(body: &str) -> Result<String, String> {
 
 /// Analyze a scanned project using the on-demand local model.
 pub fn analyze_project(config: &AiConfig, project_id: &str) -> Result<AiAnalysis, String> {
-    analyze_with(config, project_id, load_project_bundle)
+    analyze_with(
+        config,
+        project_id,
+        load_project_bundle,
+        &AnalysisControl::default(),
+        None,
+    )
+}
+
+pub fn stream_project(
+    config: &AiConfig,
+    project_id: &str,
+    control: &AnalysisControl,
+    mut send: impl FnMut(&str) -> Result<(), String>,
+) -> Result<AiAnalysis, String> {
+    analyze_with(
+        config,
+        project_id,
+        load_project_bundle,
+        control,
+        Some(&mut send),
+    )
 }
 
 fn analyze_with(
     config: &AiConfig,
     project_id: &str,
     load: impl FnOnce(&str) -> Result<(ProjectInfo, ProjectAssessment, Option<String>), String>,
+    control: &AnalysisControl,
+    on_delta: Option<&mut OnDelta<'_>>,
 ) -> Result<AiAnalysis, String> {
     let _busy = begin_request(config)?;
+    control.check()?;
     let generation = STOP_GENERATION.load(AtomicOrdering::Acquire);
     let (project, assessment, note) = load(project_id)?;
-    let status = start_or_reuse(config, generation)?;
+    let status = start_or_reuse(config, generation, control)?;
+    control.check()?;
     if STOP_GENERATION.load(AtomicOrdering::Acquire) != generation {
         return Err("本地分析已取消".into());
     }
     let prompt = build_prompt(&project, &assessment, note.as_deref());
     let system = "你是本地运行的中文项目分析助手，回答须简洁、客观、可执行。";
-    let payload = chat_request_body(system, &prompt);
-    let response = http_request(
+    let payload = chat_request_body(system, &prompt, on_delta.is_some());
+    let response = send_request(
         config.port,
         "POST",
         "/v1/chat/completions",
-        &[("Content-Type", "application/json")],
         Some(payload.as_bytes()),
         CHAT_TIMEOUT,
-    );
+        Some(control),
+    )
+    .and_then(|socket| {
+        socket
+            .set_read_timeout(Some(POLL_INTERVAL))
+            .map_err(|e| format!("设置本地分析读取超时失败: {e}"))?;
+        let mut ignore = |_: &str| Ok(());
+        read_http_response(
+            BufReader::new(AnalysisReader { socket, control }),
+            Some(on_delta.unwrap_or(&mut ignore)),
+        )
+    });
+    control
+        .connection
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     mark_used(config.port);
+    control.check()?;
     if STOP_GENERATION.load(AtomicOrdering::Acquire) != generation {
         return Err("本地分析已取消".into());
     }
@@ -860,11 +1017,10 @@ fn analyze_with(
             clip(body.trim(), 300)
         ));
     }
-    let summary = parse_chat_content(&body)?;
     Ok(AiAnalysis {
         project_id: project_id.to_string(),
         model: status.selected_model.unwrap_or_else(|| ALIAS.to_string()),
-        summary,
+        summary: body,
         created_at: chrono::Utc::now().timestamp(),
     })
 }
@@ -1072,7 +1228,7 @@ mod tests {
 
     #[test]
     fn http_response_limits_are_checked_before_allocation() {
-        let read = |s: &str| read_http_response(s.as_bytes());
+        let read = |s: &str| read_http_response(s.as_bytes(), None);
         let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
         let ok = format!("{chunked}2\r\nOK\r\n3\r\n好\r\n0\r\n\r\n");
         assert_eq!(read(&ok).unwrap(), (200, "OK好".into()));
@@ -1087,6 +1243,85 @@ mod tests {
         );
         assert!(read("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi").is_err());
         assert!(read("not-http 200 OK\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn stream_handles_chunk_boundaries_fixed_length_and_legacy_json() {
+        let data =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n";
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n";
+        let mut chunked = format!("{header}Transfer-Encoding: chunked\r\n\r\n").into_bytes();
+        for part in data.as_bytes().chunks(3) {
+            chunked.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            chunked.extend_from_slice(part);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        for wire in [
+            chunked,
+            format!("{header}Content-Length: {}\r\n\r\n{data}", data.len()).into_bytes(),
+            format!("{header}\r\n{data}").into_bytes(),
+        ] {
+            let mut updates = vec![];
+            let result = read_http_response(
+                wire.as_slice(),
+                Some(&mut |delta| {
+                    updates.push(delta.to_string());
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            assert_eq!(result, (200, "你好".to_string()));
+            assert_eq!(updates, ["你好"]);
+        }
+        let json = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"fallback\"}}]}";
+        assert_eq!(
+            read_http_response(json.as_bytes(), Some(&mut |_| panic!()))
+                .unwrap()
+                .1,
+            "fallback"
+        );
+        let failure = "HTTP/1.1 503 Busy\r\nContent-Type: text/event-stream\r\n\r\nbusy";
+        assert_eq!(
+            read_http_response(failure.as_bytes(), Some(&mut |_| panic!())).unwrap(),
+            (503, "busy".into())
+        );
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_stalled_response_without_stopping_the_service() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        let service = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = service.local_addr().unwrap();
+        let socket = TcpStream::connect(addr).unwrap();
+        socket.set_read_timeout(Some(POLL_INTERVAL)).unwrap();
+        let (mut server, _) = service.accept().unwrap();
+        // Test the polling fallback even if the platform cannot interrupt read().
+        let control = Arc::new(AnalysisControl::default());
+        let pending = Arc::clone(&control);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            read_http_response(
+                BufReader::new(AnalysisReader {
+                    socket,
+                    control: &pending,
+                }),
+                Some(&mut |delta| {
+                    tx.send(delta.to_string()).unwrap();
+                    Ok(())
+                }),
+            )
+        });
+        // Deliberately leave a single HTTP chunk open, with no completion event.
+        server.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\nffff\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "first");
+        control.cancel();
+        assert!(reader.join().unwrap().unwrap_err().contains("已取消"));
+        assert!(control.check().is_err());
+        let next = TcpStream::connect(addr).unwrap();
+        assert!(control.attach(&next).is_err());
+        AnalysisControl::default().attach(&next).unwrap();
     }
 
     #[test]
@@ -1227,8 +1462,14 @@ mod tests {
         db.save_snapshot(&[project], &[(project_id.clone(), assessment)])
             .unwrap();
         db.save_note(&project_id, "下周发布测试版").unwrap();
-        let analysis = analyze_with(&config, &project_id, |id| load_from_db(&db, id))
-            .expect("analyze via mock");
+        let analysis = analyze_with(
+            &config,
+            &project_id,
+            |id| load_from_db(&db, id),
+            &AnalysisControl::default(),
+            None,
+        )
+        .expect("analyze via mock");
         assert_eq!(analysis.project_id, project_id);
         assert_eq!(analysis.model, "demo-chat.gguf");
         assert_eq!(analysis.summary, "总结：项目健康，建议先处理 TODO。");

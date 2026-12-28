@@ -2210,6 +2210,17 @@ body:has(.drawer-layer) { overflow: hidden; }
   color: var(--text-muted);
 }
 
+.drawer-todo-filters {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.drawer-todo-filters .text-input {
+  flex: 1;
+  min-width: 0;
+}
+
 .drawer-todo-list,
 .drawer-commit-list {
   display: flex;
@@ -2294,13 +2305,8 @@ body:has(.drawer-layer) { overflow: hidden; }
 }
 
 .drawer-list-more {
+  width: 100%;
   margin-top: 8px;
-  padding: 7px 10px;
-  border: 1px dashed var(--border-strong);
-  border-radius: var(--radius-sm);
-  color: var(--text-muted);
-  font-size: 11.5px;
-  text-align: center;
 }
 
 .drawer-empty-inline--loading {
@@ -2503,21 +2509,10 @@ body:has(.drawer-layer) { overflow: hidden; }
   background: var(--primary-soft);
 }
 
-.ai-insight--loading,
 .ai-insight--error {
-  flex-direction: row;
-  align-items: center;
   gap: 9px;
   font-size: 11.5px;
-}
-
-.ai-insight--loading {
-  border-color: var(--border);
-  background: var(--surface-subtle);
-  color: var(--text-secondary);
-}
-
-.ai-insight--error {
+  flex-direction: row;
   align-items: flex-start;
   border-color: var(--attention-border);
   background: var(--attention-bg);

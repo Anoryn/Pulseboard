@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
 export type ProjectStatus = 'attention' | 'active' | 'stalled';
@@ -207,6 +207,10 @@ export function getRecentCommits(path: string, limit?: number): Promise<CommitIt
   return call<CommitItem[]>('get_recent_commits', limit === undefined ? { path } : { path, limit });
 }
 
+export function getProjectTodos(projectId: string, fingerprint: string): Promise<TodoItem[]> {
+  return call<TodoItem[]>('get_project_todos', { projectId, fingerprint });
+}
+
 export function saveNote(projectId: string, content: string): Promise<void> {
   return call<void>('save_note', { projectId, content });
 }
@@ -235,6 +239,16 @@ export function updateAiConfig(ai: AiConfig): Promise<AiConfig> {
   return call<AiConfig>('update_ai_config', { ai });
 }
 
-export function aiAnalyzeProject(projectId: string): Promise<AiAnalysis> {
-  return call<AiAnalysis>('ai_analyze_project', { projectId });
+export function aiAnalyzeProject(projectId: string, receive: (text: string) => void) {
+  const onDelta = new Channel<string>(receive);
+  return {
+    result: call<AiAnalysis>('ai_analyze_project', { projectId, onDelta }),
+    cancel: async () => {
+      // A very fast close can race registration of the async Tauri command.
+      const cancel = () => call<boolean>('cancel_ai_analysis', { requestId: onDelta.id });
+      if (await cancel()) return;
+      await new Promise((resolve) => window.setTimeout(resolve, 100));
+      if (!await cancel()) throw new Error('分析请求已结束或尚未开始');
+    },
+  };
 }

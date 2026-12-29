@@ -12,3 +12,4 @@ target/
 /cache/
 /.workbuddy/
 *.log
+*.msi

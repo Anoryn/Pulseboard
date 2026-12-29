@@ -536,9 +536,9 @@ async function run() {
     await click('检查更新');
     await shown('发现新版本 v1.1.0');
     assert.ok((await page.locator('.settings-update').innerText()).includes('https://github.com/Anoryn/Pulseboard/releases/tag/v1.1.0'));
-    releaseBody = '{"tag_name":"v1.0.0","html_url":"https://github.com/Anoryn/Pulseboard/releases/tag/v1.0.0","draft":false,"prerelease":false}';
+    releaseBody = '{"tag_name":"v1.0.1","html_url":"https://github.com/Anoryn/Pulseboard/releases/tag/v1.0.1","draft":false,"prerelease":false}';
     await click('检查更新');
-    await page.locator('.settings-update').filter({ hasText: '当前已是最新版本（v1.0.0）' }).waitFor();
+    await page.locator('.settings-update').filter({ hasText: '当前已是最新版本（v1.0.1）' }).waitFor();
     releaseStatus = 500;
     releaseBody = 'internal-detail secret-release-token';
     await click('检查更新');

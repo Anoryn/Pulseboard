@@ -18,6 +18,7 @@ fn main() {
             "update_ai_config",
             "ai_analyze_project",
             "cancel_ai_analysis",
+            "check_update",
         ]);
         tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
             .expect("构建桌面命令权限失败");

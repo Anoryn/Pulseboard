@@ -1,5 +1,7 @@
 import { useState } from 'react';
+import packageJson from '../../package.json';
 import {
+  checkUpdate,
   errorMessage,
   INTERVAL_ERROR,
   INTERVAL_WARNING,
@@ -7,6 +9,7 @@ import {
   validRefreshInterval,
   type AppConfig,
   type DashboardData,
+  type UpdateInfo,
 } from '../lib/api';
 import { formatInterval, normalizeInputPath } from '../lib/format';
 import {
@@ -16,7 +19,9 @@ import {
   IconExternal,
   IconFolder,
   IconFolderOpen,
+  IconCheck,
   IconPlus,
+  IconRefresh,
   IconSliders,
   IconTrash,
   IconWarning,
@@ -30,7 +35,7 @@ interface RootSettingsProps {
 }
 
 const INTERVAL_PRESETS = [0, 60, 300, 900, 1800];
-type Section = 'roots' | 'ignore' | 'interval';
+type Section = 'roots' | 'ignore' | 'interval' | 'update';
 
 function isWindowsAbsolutePath(path: string): boolean {
   return /^[A-Za-z]:\\/.test(path) || /^\\\\[^\\]+\\[^\\]+/.test(path);
@@ -49,6 +54,8 @@ export function RootSettings({ data, warnings, onSaveConfig, onReveal }: RootSet
   const [pathInput, setPathInput] = useState('');
   const [error, setError] = useState<{ section: Section; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
 
   const editInterval = (value: string) => {
     setIntervalDraft(value === String(config.refresh_interval_sec) ? null : value);
@@ -180,6 +187,18 @@ export function RootSettings({ data, warnings, onSaveConfig, onReveal }: RootSet
     }
     const ok = await persist('interval', { ...config, refresh_interval_sec: parsed }, '刷新间隔已保存');
     if (ok) setIntervalDraft(null);
+  };
+
+  const checkUpdates = async () => {
+    setUpdateBusy(true);
+    setError(null);
+    try {
+      setUpdate(await checkUpdate(true));
+    } catch (err) {
+      showError('update', errorMessage(err, '检查更新失败，请稍后重试。'));
+    } finally {
+      setUpdateBusy(false);
+    }
   };
 
   return (
@@ -424,6 +443,41 @@ export function RootSettings({ data, warnings, onSaveConfig, onReveal }: RootSet
         </div>
         {renderError('interval')}
       </details>
+
+      <section className="settings-card">
+        <div className="settings-card__head">
+          <div>
+            <h2 className="settings-card__title">版本与更新</h2>
+            <p className="settings-card__desc">
+              当前版本 v{packageJson.version}。仅检查 GitHub 正式版本，不会自动下载或安装。
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn--secondary"
+            onClick={() => void checkUpdates()}
+            disabled={updateBusy}
+          >
+            <IconRefresh size={15} /> {updateBusy ? '检查中…' : '检查更新'}
+          </button>
+        </div>
+        {update && (
+          <div className="settings-update" role="status">
+            {update.update_available ? (
+              <>
+                <strong>发现新版本 v{update.latest_version}</strong>
+                <p>
+                  当前版本 v{update.current_version} · 发布地址：
+                  <span className="settings-update__url">{update.release_url}</span>
+                </p>
+              </>
+            ) : (
+              <p><IconCheck size={15} /> 当前已是最新版本（v{update.latest_version}）。</p>
+            )}
+          </div>
+        )}
+        {renderError('update')}
+      </section>
     </div>
   );
 }

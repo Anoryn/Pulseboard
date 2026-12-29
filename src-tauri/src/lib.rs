@@ -9,6 +9,7 @@ pub mod core {
     pub mod rules;
     pub mod scanner;
     pub mod static_info;
+    pub mod update;
 }
 
 pub use core::model::{AppConfig, ProjectInfo, ScanResult, TodoItem};

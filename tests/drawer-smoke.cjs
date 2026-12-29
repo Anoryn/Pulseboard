@@ -39,8 +39,14 @@ const requests = [];
 let healthChecks = 0;
 let serviceReady = true;
 let mode = 'hold';
+let releaseStatus = 200;
+let releaseBody = '{"tag_name":"v1.1.0","html_url":"https://github.com/Anoryn/Pulseboard/releases/tag/v1.1.0","draft":false,"prerelease":false}';
 const delta = (text) => 'data: ' + JSON.stringify({ choices: [{ delta: { content: text } }] }) + '\r\n\r\n';
 const server = http.createServer((req, res) => {
+  if (req.url === '/releases/latest') {
+    res.writeHead(releaseStatus, { 'Content-Type': 'application/json' });
+    return res.end(releaseBody);
+  }
   if (req.url === '/health') {
     healthChecks++;
     if (!serviceReady) return res.writeHead(503).end('{"status":"loading"}');
@@ -96,6 +102,7 @@ async function run() {
       // WebView2 Runtime 154+ drops --remote-debugging-port supplied via the
       // standard environment variable; the e2e feature forwards it explicitly.
       PULSEBOARD_WEBVIEW_ARGS: '--remote-debugging-port=0 --remote-allow-origins=*',
+      PULSEBOARD_RELEASES_URL: 'http://127.0.0.1:' + server.address().port + '/releases/latest',
     },
   });
   let browser, page;
@@ -525,6 +532,20 @@ async function run() {
     assert.equal(readConfig().refresh_interval_sec, 86400);
     assert.deepEqual(errors, []);
     console.log('PASS out-of-range IPC updates rejected, invalid disk interval corrected only on save');
+
+    await click('检查更新');
+    await shown('发现新版本 v1.1.0');
+    assert.ok((await page.locator('.settings-update').innerText()).includes('https://github.com/Anoryn/Pulseboard/releases/tag/v1.1.0'));
+    releaseBody = '{"tag_name":"v1.0.0","html_url":"https://github.com/Anoryn/Pulseboard/releases/tag/v1.0.0","draft":false,"prerelease":false}';
+    await click('检查更新');
+    await page.locator('.settings-update').filter({ hasText: '当前已是最新版本（v1.0.0）' }).waitFor();
+    releaseStatus = 500;
+    releaseBody = 'internal-detail secret-release-token';
+    await click('检查更新');
+    await page.getByRole('alert').filter({ hasText: '暂时无法连接更新服务' }).waitFor();
+    assert.doesNotMatch(await page.locator('body').innerText(), /internal-detail|secret-release-token/);
+    assert.deepEqual(errors, []);
+    console.log('PASS update check, latest version and private error filtering');
   } catch (error) {
     console.error('Desktop process', app.exitCode, app.signalCode);
     if (page && !page.isClosed()) {

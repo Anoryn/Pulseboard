@@ -9,6 +9,7 @@ use pulseboard_core::core::db::Database;
 use pulseboard_core::core::git::recent_commits;
 use pulseboard_core::core::model::{
     AiAnalysis, AiConfig, AiStatus, AppConfig, CommitItem, DashboardData, RuleConfig, ScanProgress,
+    UpdateInfo,
 };
 use pulseboard_core::core::paths::{
     begin_scan, cache_dir, ensure_cache_dir, load_config, log_event, normalize_path, read_config,
@@ -16,6 +17,7 @@ use pulseboard_core::core::paths::{
 };
 use pulseboard_core::core::rules::{assess_owned, read_rules_from, save_rules};
 use pulseboard_core::core::scanner::scan_with_progress;
+use pulseboard_core::core::update::{check_for_update, UpdateCache};
 use pulseboard_core::TodoItem;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -350,6 +352,18 @@ async fn ai_analyze_project(
     result
 }
 
+#[tauri::command]
+async fn check_update(
+    force: Option<bool>,
+    cache: tauri::State<'_, UpdateCache>,
+) -> Result<UpdateInfo, String> {
+    let cache = cache.inner().clone();
+    run_command("check_update_failed", move || {
+        check_for_update(force.unwrap_or(false), &cache, env!("CARGO_PKG_VERSION"))
+    })
+    .await
+}
+
 fn directory_overrides(dir: &Path) -> AppDirectoriesOverride {
     AppDirectoriesOverride::Directories(AppDirectoryOverrides {
         config: Some(dir.to_owned()),
@@ -365,6 +379,7 @@ fn main() {
     context.config_mut().app.app_directories_override = Some(directory_overrides(&cache_dir()));
     tauri::Builder::default()
         .manage(ActiveAnalysis::default())
+        .manage(UpdateCache::default())
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(|_window, event| {
             if let tauri::WindowEvent::Destroyed = event {
@@ -398,7 +413,8 @@ fn main() {
             stop_ai_model,
             update_ai_config,
             ai_analyze_project,
-            cancel_ai_analysis
+            cancel_ai_analysis,
+            check_update
         ])
         .run(context)
         .expect("Pulseboard 启动失败");

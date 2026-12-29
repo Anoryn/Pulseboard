@@ -154,6 +154,14 @@ export interface AiAnalysis {
   created_at: number;
 }
 
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  checked_at: number;
+}
+
 /** Only app-authored messages are suitable for toasts and inline errors. */
 export class ApiError extends Error {
   readonly command: string;
@@ -194,6 +202,10 @@ function describeError(command: string, error: unknown): string {
     case 'save_note':
       if (detail.startsWith('备注内容不能超过')) return '备注最多可写 20000 个字符，请精简后保存。';
       return '备注未保存，请检查数据目录是否可写后重试。';
+    case 'check_update':
+      if (detail.startsWith('暂无已发布的版本')) return '暂无已发布的版本。';
+      if (detail.startsWith('检查更新过于频繁')) return '检查更新过于频繁，请稍后重试。';
+      return '暂时无法连接更新服务，请检查网络或稍后重试。';
     case 'get_ai_status': return '无法读取本地 AI 状态，请刷新后重试。';
     case 'stop_ai_model': return '未能停止模型，请刷新状态后重试。';
     case 'start_ai_model':
@@ -310,6 +322,10 @@ export function stopAiModel(): Promise<AiStatus> {
 
 export function updateAiConfig(ai: AiConfig): Promise<AiConfig> {
   return call<AiConfig>('update_ai_config', { ai });
+}
+
+export function checkUpdate(force = false): Promise<UpdateInfo> {
+  return call<UpdateInfo>('check_update', { force });
 }
 
 export function aiAnalyzeProject(projectId: string, receive: (text: string) => void) {

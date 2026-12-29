@@ -22,6 +22,7 @@
     "allow-stop-ai-model",
     "allow-update-ai-config",
     "allow-ai-analyze-project",
-    "allow-cancel-ai-analysis"
+    "allow-cancel-ai-analysis",
+    "allow-check-update"
   ]
 }

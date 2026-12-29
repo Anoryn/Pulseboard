@@ -1659,6 +1659,33 @@ body:has(.drawer-layer) { overflow: hidden; }
   margin-top: 10px;
 }
 
+.settings-update {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.settings-update strong {
+  color: var(--text);
+}
+
+.settings-update p {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 6px 0 0;
+}
+
+.settings-update__url {
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+}
+
 .settings-options {
   padding-block: 0;
 }

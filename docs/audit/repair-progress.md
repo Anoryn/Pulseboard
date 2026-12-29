@@ -2,11 +2,11 @@
 
 ## 续作入口
 
-从头读取 `audit-report.md`、本文件、`repair-notes.md`，再执行 `git status --short --branch` 和 `git diff`，检查未跟踪文件及代码是否与记录一致。以末尾最新记录为准。只重跑修改影响的验证和最终总回归。
+从头读取 `docs/audit/audit-report.md`、本文件、`docs/audit/repair-notes.md`，再执行 `git status --short --branch` 和 `git diff`，检查未跟踪文件及代码是否与记录一致。以末尾最新记录为准。只重跑修改影响的验证和最终总回归。
 
 ## 2026-12-29 起点
 
-- 基线为 `feat/insight-stream-and-todos` 分支的 `2e43e9a`。原有未提交的 `src-tauri/src/core/scanner.rs` 和 `static_info.rs` 已含 F-01 改动及用例。根目录的 `audit-report.md` 为用户提供的未跟踪文件。保留上述内容。
+- 基线为 `feat/insight-stream-and-todos` 分支的 `2e43e9a`。原有未提交的 `src-tauri/src/core/scanner.rs` 和 `static_info.rs` 已含 F-01 改动及用例。`docs/audit/audit-report.md` 原为根目录的未跟踪文件，现已归入 `docs/audit/`。保留上述内容。
 - 已读原始报告、核对后端主入口、SQLite、配置、CLI 与前端调用。原报告只做静态检查，其结论须以实测更新。尚无本轮通过验证的修复。
 - 正在并行处理扫描与 Git（F-01、07、08、11、12）、前端与回归（F-04、06）、窗口与编辑器（F-10）、数据和桌面集成（F-02、03、05、06、09、13、14）。`package.json` 和 `pnpm-lock.yaml` 已添加测试依赖，待构建与实测。
 - 下一步先完成配置与数据库的安全写入、兼容迁移和隔离测试，再集成 Tauri 权限、窗口及扫描结果，执行全套构建和桌面回归。所有条目暂处核查中。
@@ -50,4 +50,4 @@
 - 逐项复核 F-01～F-14 全部闭合（F-07 不构成缺陷）；MSI 7,155,712 字节，内嵌 EXE 与当前 release 可执行文件逐字节一致（仅 3 字节打包类型标记差异），CLI 完全一致，WiX 含 WebView2 检测与引导。
 - 桌面数据落点由 `src-tauri/tests/cache_location.rs` 隔离子进程验证：模拟 Program Files 安装写入 `%LOCALAPPDATA%/Pulseboard/cache`，便携副本写入程序旁 `cache`，`PULSEBOARD_CACHE` 覆盖生效；README 已同步说明。
 - 桌面回归发现本机 WebView2 Runtime 159 静默忽略环境变量 `--remote-debugging-port`（Runtime 154+ 行为变更）。新增默认关闭的 `e2e` Cargo 特性，由 `PULSEBOARD_WEBVIEW_ARGS` 仅在测试二进制转发浏览器参数；测试产物独立放在 `src-tauri/target/e2e`，正式 MSI 不含该特性。`pnpm build:e2e` 与 `pnpm test:e2e` 17 组场景全部通过。
-- 已更新 `audit-report.md` 第 10 节复核结论与 `repair-notes.md` 决策记录；本轮全部修复提交 Git。
+- 已更新 `docs/audit/audit-report.md` 第 10 节复核结论与 `docs/audit/repair-notes.md` 决策记录；本轮全部修复提交 Git。

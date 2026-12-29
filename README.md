@@ -59,3 +59,4 @@ pnpm test:e2e -- src-tauri/target/e2e/release/pulseboard.exe
 | [src-tauri/src/core/](src-tauri/src/core/) | 项目发现、扫描、状态判定、SQLite 存储和模型调用 |
 | [src-tauri/src/bin/](src-tauri/src/bin/) | 命令行入口，可用 `pulseboard-cli help` 查看用法 |
 | [tests/](tests/) | Windows 桌面回归脚本 |
+| [docs/audit/](docs/audit/) | 代码审计报告、修复进度与技术决策记录 |

@@ -765,7 +765,7 @@ fn start_or_reuse(
 /// Stop only the child spawned by Pulseboard.
 pub fn stop_server() -> Result<AiStatus, String> {
     cleanup_on_exit();
-    Ok(ai_status(&load_config().ai))
+    Ok(ai_status(&load_config()?.ai))
 }
 
 /// Kill the managed child on application exit.
@@ -798,7 +798,11 @@ fn load_from_db(
         .load_note(project_id)
         .map_err(|e| format!("无法读取项目备注: {}", e))?;
     // Rule edits can change the displayed status without a new filesystem scan.
-    let assessment = assess(&entry.project, rules, chrono::Utc::now().timestamp());
+    let assessment = assess(
+        &entry.project,
+        rules,
+        time::UtcDateTime::now().unix_timestamp(),
+    );
     Ok((entry.project, assessment, note))
 }
 
@@ -813,9 +817,14 @@ fn load_project_bundle(
     let project = cache
         .remove(project_id)
         .ok_or_else(|| format!("未找到项目：{}（请先执行一次扫描）", project_id))?;
-    let assessment = assess(&project, &load_rules(), chrono::Utc::now().timestamp());
-    let note = load_config().notes.get(project_id).cloned();
-    Ok((project, assessment, note))
+    let assessment = assess(
+        &project,
+        &load_rules(),
+        time::UtcDateTime::now().unix_timestamp(),
+    );
+    // A build without SQLite cannot read current notes. Never send a stale
+    // config.json entry that the user may already have cleared.
+    Ok((project, assessment, None))
 }
 
 fn clip(text: &str, max_chars: usize) -> String {
@@ -1023,7 +1032,7 @@ fn analyze_with(
         project_id: project_id.to_string(),
         model: status.selected_model.unwrap_or_else(|| ALIAS.to_string()),
         summary: body,
-        created_at: chrono::Utc::now().timestamp(),
+        created_at: time::UtcDateTime::now().unix_timestamp(),
     })
 }
 

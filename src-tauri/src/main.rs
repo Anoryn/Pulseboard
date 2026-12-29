@@ -8,136 +8,103 @@ use pulseboard_core::core::ai::{
 use pulseboard_core::core::db::Database;
 use pulseboard_core::core::git::recent_commits;
 use pulseboard_core::core::model::{
-    AiAnalysis, AiConfig, AiStatus, AppConfig, CommitItem, DashboardData, DashboardProject,
-    RuleConfig, ScanProgress,
+    AiAnalysis, AiConfig, AiStatus, AppConfig, CommitItem, DashboardData, RuleConfig, ScanProgress,
 };
 use pulseboard_core::core::paths::{
-    cache_dir, ensure_cache_dir, load_config, normalize_path, regular_path, save_config,
-    system_drive_warning,
+    begin_scan, cache_dir, ensure_cache_dir, load_config, log_event, normalize_path, read_config,
+    rules_path, system_drive_warning, valid_interval, ConfigEdit,
 };
-use pulseboard_core::core::rules::{assess_owned, load_rules, save_rules};
+use pulseboard_core::core::rules::{assess_owned, read_rules_from, save_rules};
 use pulseboard_core::core::scanner::scan_with_progress;
 use pulseboard_core::TodoItem;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
-use tauri::{Emitter, WebviewWindowBuilder, Window};
+use tauri::utils::config::{AppDirectoriesOverride, AppDirectoryOverrides};
+use tauri::{Emitter, Window};
 use tauri_plugin_dialog::DialogExt;
 
-/// Split a command line into tokens while honoring double quotes, so values like
-/// `"C:\Program Files\Editor\Code.exe" -g` are parsed as program + arguments.
-fn split_command_line(input: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut in_quotes = false;
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            if in_quotes && chars.peek() == Some(&'"') {
-                chars.next();
-                current.push('"');
-            } else {
-                in_quotes = !in_quotes;
-            }
-            in_token = true;
-        } else if c.is_whitespace() && !in_quotes {
-            if in_token {
-                tokens.push(std::mem::take(&mut current));
-                in_token = false;
-            }
-        } else {
-            current.push(c);
-            in_token = true;
-        }
-    }
-    if in_token {
-        tokens.push(current);
-    }
-    tokens
+mod editor;
+mod window_state;
+
+// File locks, SQLite busy waits, Git and model calls must stay off the UI thread.
+// Persist only the operation name, never a rejected payload or a native error.
+async fn run_command<T: Send + 'static>(
+    failure: &'static str,
+    task: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|result| result)
+        .inspect_err(|_| log_event(failure))
 }
 
-#[cfg(windows)]
-fn quote_cmd_arg(arg: &str) -> String {
-    let needs_quotes = arg.is_empty()
-        || arg.chars().any(|c| {
-            c.is_whitespace() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '(' | ')')
+fn current_rules() -> Result<RuleConfig, String> {
+    read_rules_from(&rules_path()).map_err(|e| format!("无法读取规则：{e}"))
+}
+
+fn same_scan_settings(left: &AppConfig, right: &AppConfig) -> bool {
+    left.roots == right.roots && left.ignore == right.ignore
+}
+
+fn build_dashboard(scan: Option<(&Window, bool)>) -> Result<DashboardData, String> {
+    let (mut config, corrected) = read_config().map_err(|e| format!("无法读取配置：{e}"))?;
+    let rules = current_rules()?;
+    let db = Database::open_default().map_err(|e| e.to_string())?;
+    let mut warnings = Vec::new();
+    if corrected {
+        warnings.push("刷新间隔超出范围，已临时调整".into());
+    }
+    let mut scan_duration_ms = 0;
+    let mut incremental = true;
+    let (mut projects, last_scan_at) = if let Some((window, full)) = scan {
+        let emit = |p: ScanProgress| {
+            let _ = window.emit("scan-progress", p);
+        };
+        let result = scan_with_progress(&config, !full, emit);
+        // A CLI edit or a settings save can change the roots while scanning.
+        // A pending refresh will collect a new snapshot with the new settings.
+        if !same_scan_settings(&config, &load_config()?) {
+            return Err("配置已变化，请刷新后重试".into());
+        }
+        scan_duration_ms = result.duration_ms;
+        incremental = result.incremental;
+        warnings.extend(result.warnings);
+        let projects = assess_owned(
+            result.projects,
+            &rules,
+            time::UtcDateTime::now().unix_timestamp(),
+        );
+        db.save_dashboard(&projects).map_err(|e| e.to_string())?;
+        emit(ScanProgress {
+            phase: "done".into(),
+            current: projects.len(),
+            total: projects.len(),
+            message: format!(
+                "扫描完成：{} 个项目，耗时 {}ms",
+                projects.len(),
+                scan_duration_ms
+            ),
         });
-    if needs_quotes {
-        format!("\"{}\"", arg.replace('"', "\"\""))
+        (projects, db.last_scan_at().map_err(|e| e.to_string())?)
     } else {
-        arg.to_string()
-    }
-}
-
-/// Launch a user-configured editor (or VS Code fallback) with `locator` appended.
-/// `.cmd`/`.bat` shims are executed through `cmd /C` because CreateProcess cannot run them.
-#[cfg(windows)]
-fn spawn_editor(command_line: &str, locator: &str) -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let mut parts = split_command_line(command_line);
-    if parts.is_empty() || parts[0].is_empty() {
-        return false;
-    }
-    let program = parts.remove(0);
-    let is_batch = Path::new(&program)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
-
-    let mut cmd = if is_batch {
-        // `""<program>" <args...>"` survives cmd.exe /C quote stripping; raw_arg avoids
-        // Rust's `\"` escaping, which cmd.exe does not interpret as an escape.
-        let mut line = format!("\"\"{}\"", program);
-        for arg in &parts {
-            line.push(' ');
-            line.push_str(&quote_cmd_arg(arg));
+        warnings.extend(system_drive_warning());
+        let (snapshot, last_scan, skipped) = db.read_snapshot().map_err(|e| e.to_string())?;
+        if skipped != 0 {
+            warnings.push(format!("部分项目快照损坏，已跳过 {skipped} 项"));
+            log_event("snapshot_rows_skipped");
         }
-        line.push(' ');
-        line.push_str(&quote_cmd_arg(locator));
-        line.push('"');
-        let mut c = std::process::Command::new("cmd.exe");
-        c.raw_arg(format!("/C {}", line));
-        c
-    } else {
-        let mut c = std::process::Command::new(&program);
-        c.args(&parts).arg(locator);
-        c
+        let projects = assess_owned(
+            snapshot.into_iter().map(|d| d.project),
+            &rules,
+            time::UtcDateTime::now().unix_timestamp(),
+        );
+        (projects, last_scan)
     };
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn().is_ok()
-}
-
-/// `assessed` lets a scan command reuse projects already assessed in this
-/// invocation instead of reloading the SQLite snapshot and assessing twice.
-fn build_dashboard(
-    db: &Database,
-    last_scan_at: Option<i64>,
-    scan_duration_ms: u64,
-    incremental: bool,
-    assessed: Option<Vec<DashboardProject>>,
-    warnings: Vec<String>,
-) -> Result<DashboardData, String> {
-    let rules = load_rules();
-    let mut config = load_config();
     config.rules = rules.clone();
-    // SQLite is authoritative for notes; config.json is a synced mirror.
     config.notes = db.load_notes().map_err(|e| e.to_string())?;
-    let mut projects = match assessed {
-        Some(projects) => projects,
-        None => {
-            let snapshot = db.load_snapshot().map_err(|e| e.to_string())?;
-            assess_owned(
-                snapshot.into_iter().map(|d| d.project),
-                &rules,
-                chrono::Utc::now().timestamp(),
-            )
-        }
-    };
-    // The drawer shows up to 30 lines. Keep all entries in SQLite and CLI results,
-    // and send only the preview plus the full count over the webview bridge.
+    // SQLite and CLI results keep the full TODO list. IPC sends a preview.
     for item in &mut projects {
         let name = item.project.display_name();
         if name != item.project.name {
@@ -159,113 +126,90 @@ fn build_dashboard(
 
 #[tauri::command]
 async fn get_dashboard() -> Result<DashboardData, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let db = Database::open_default().map_err(|e| e.to_string())?;
-        let last_scan_at = db.last_scan_at().map_err(|e| e.to_string())?;
-        build_dashboard(
-            &db,
-            last_scan_at,
-            0,
-            true,
-            None,
-            system_drive_warning().into_iter().collect(),
-        )
-    })
-    .await
-    .map_err(|e| format!("读取项目快照失败: {e}"))?
+    run_command("get_dashboard_failed", || build_dashboard(None)).await
 }
 
 #[tauri::command]
 async fn scan_projects_cmd(window: Window, full: bool) -> Result<DashboardData, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let config = load_config();
-        let emit = |p: ScanProgress| {
-            let _ = window.emit("scan-progress", p);
-        };
-        let result = scan_with_progress(&config, !full, emit);
-        let now = chrono::Utc::now().timestamp();
-        let assessed = assess_owned(result.projects, &load_rules(), now);
-        let db = Database::open_default().map_err(|e| e.to_string())?;
-        db.save_dashboard(&assessed).map_err(|e| e.to_string())?;
-        emit(ScanProgress {
-            phase: "done".into(),
-            current: assessed.len(),
-            total: assessed.len(),
-            message: format!(
-                "扫描完成：{} 个项目，耗时 {}ms",
-                assessed.len(),
-                result.duration_ms
-            ),
-        });
-        build_dashboard(
-            &db,
-            Some(now),
-            result.duration_ms,
-            result.incremental,
-            Some(assessed),
-            result.warnings,
-        )
+    run_command("scan_projects_failed", move || {
+        let _guard = begin_scan()?;
+        build_dashboard(Some((&window, full)))
     })
     .await
-    .map_err(|e| format!("扫描任务执行失败: {}", e))?
 }
 
-#[tauri::command]
-fn update_config(config: AppConfig) -> Result<AppConfig, String> {
-    // Notes are authoritative in SQLite; never let a stale frontend config wipe them.
-    let db = Database::open_default().map_err(|e| e.to_string())?;
-    let mut config = config;
-    // Folder and interval edits must not undo a newer AI or rule change.
-    config.ai = load_config().ai;
-    config.rules = load_rules();
-    config.notes = db.load_notes().map_err(|e| e.to_string())?;
-    save_config(&config).map_err(|e| e.to_string())?;
-    Ok(config)
-}
-
-#[tauri::command]
-fn update_rules(rules: RuleConfig) -> Result<RuleConfig, String> {
-    save_rules(&rules).map_err(|e| e.to_string())?;
-    let saved = load_rules();
-    let mut config = load_config();
-    config.rules = saved.clone();
-    save_config(&config).map_err(|e| e.to_string())?;
-    Ok(saved)
-}
-
-#[tauri::command]
-fn reveal_in_explorer(path: String) -> Result<(), String> {
-    let target = std::path::Path::new(&path);
-    if !target.exists() {
-        return Err(format!("路径不存在: {}", path));
+fn apply_settings(
+    current: &mut AppConfig,
+    config: AppConfig,
+    previous: Option<&AppConfig>,
+) -> Result<(), String> {
+    if !valid_interval(config.refresh_interval_sec) {
+        return Err("刷新间隔必须为 0 或 10 到 86400 秒".into());
     }
-    #[cfg(windows)]
-    {
-        let arg = if target.is_dir() {
-            path.clone()
-        } else {
-            format!("/select,\"{}\"", path)
-        };
-        std::process::Command::new("explorer")
-            .arg(arg)
-            .spawn()
-            .map_err(|e| format!("无法打开资源管理器: {}", e))?;
+    if previous.is_some_and(|old| {
+        !same_scan_settings(old, current)
+            || old.refresh_interval_sec != current.refresh_interval_sec
+    }) {
+        return Err("配置已变化，请刷新后重试".into());
     }
+    current.roots = config.roots;
+    current.ignore = config.ignore;
+    current.refresh_interval_sec = config.refresh_interval_sec;
     Ok(())
 }
 
 #[tauri::command]
+async fn update_config(
+    config: AppConfig,
+    previous: Option<AppConfig>,
+) -> Result<AppConfig, String> {
+    run_command("update_config_failed", move || {
+        let mut edit = ConfigEdit::begin()?;
+        apply_settings(&mut edit.config, config, previous.as_ref())?;
+        edit.config.rules = current_rules()?;
+        let db = Database::open_default().map_err(|e| e.to_string())?;
+        let notes = db.load_notes().map_err(|e| e.to_string())?;
+        edit.save()?;
+        edit.config.notes = notes;
+        Ok(edit.config)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn update_rules(rules: RuleConfig) -> Result<RuleConfig, String> {
+    run_command("update_rules_failed", move || {
+        let mut edit = ConfigEdit::begin()?;
+        current_rules()?;
+        save_rules(&rules).map_err(|e| e.to_string())?;
+        let saved = current_rules()?;
+        // rules.json is authoritative. A conflict in the legacy mirror must
+        // never roll back the user's edits or overwrite an external change.
+        edit.config.rules = saved.clone();
+        if edit.save().is_err() {
+            log_event("rules_mirror_failed");
+        }
+        Ok(saved)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn reveal_in_explorer(path: String) -> Result<(), String> {
+    run_command("reveal_failed", move || editor::reveal_in_explorer(&path)).await
+}
+
+#[tauri::command]
 async fn pick_project_folder(window: Window) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        window
+    run_command("pick_folder_failed", move || {
+        Ok(window
             .dialog()
             .file()
             .set_title("选择项目根目录")
             .blocking_pick_folder()
-            .map(|folder| folder.to_string())
+            .map(|folder| folder.to_string()))
     })
     .await
-    .map_err(|e| format!("选择目录失败: {e}"))
 }
 
 #[tauri::command]
@@ -273,175 +217,86 @@ async fn get_project_todos(
     project_id: String,
     fingerprint: String,
 ) -> Result<Vec<TodoItem>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    run_command("get_todos_failed", move || {
         let db = Database::open_default().map_err(|e| e.to_string())?;
         db.load_todos(&project_id, &fingerprint)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "项目快照已变化或不完整，请刷新后重试".to_string())
     })
     .await
-    .map_err(|e| format!("读取待办失败：{e}"))?
 }
 
 #[tauri::command]
 async fn get_recent_commits(path: String, limit: Option<usize>) -> Result<Vec<CommitItem>, String> {
-    let target = Path::new(&path);
-    if !target.exists() {
-        return Err(format!("路径不存在: {}", path));
-    }
-    let limit = limit.unwrap_or(12).clamp(1, 50);
-    tauri::async_runtime::spawn_blocking(move || recent_commits(Path::new(&path), limit))
-        .await
-        .map_err(|e| format!("读取最近提交失败: {e}"))
+    run_command("get_commits_failed", move || {
+        let target = Path::new(&path);
+        if !target.exists() {
+            return Err("项目目录不存在".into());
+        }
+        Ok(recent_commits(target, limit.unwrap_or(12).clamp(1, 50)))
+    })
+    .await
 }
 
 #[tauri::command]
-fn save_note(project_id: String, content: String) -> Result<(), String> {
-    if content.chars().count() > 20_000 {
-        return Err("备注内容不能超过 20000 个字符".to_string());
-    }
-    let db = Database::open_default().map_err(|e| e.to_string())?;
-    let previous_config = load_config();
-    let mut config = previous_config.clone();
-    // Start from authoritative SQLite notes so config.json mirrors the database.
-    let mut notes = db.load_notes().map_err(|e| e.to_string())?;
-    if content.is_empty() {
-        notes.remove(&project_id);
-    } else {
-        notes.insert(project_id.clone(), content.clone());
-    }
-    config.notes = notes;
-    save_config(&config)
-        .map_err(|e| format!("保存备注失败：无法写入配置文件（SQLite 未修改）: {}", e))?;
-    if let Err(e) = db.save_note(&project_id, &content) {
-        // Roll back the config mirror so both stores stay consistent on DB failure.
-        let rollback = save_config(&previous_config)
-            .map_err(|re| format!("保存备注失败: {}；且回滚配置文件失败: {}", e, re));
-        return Err(match rollback {
-            Err(msg) => msg,
-            Ok(()) => format!("保存备注失败（已回滚配置文件）: {}", e),
-        });
-    }
-    Ok(())
+async fn save_note(project_id: String, content: String) -> Result<(), String> {
+    run_command("save_note_failed", move || {
+        if content.chars().count() > 20_000 {
+            return Err("备注内容不能超过 20000 个字符".to_string());
+        }
+        Database::open_default()
+            .and_then(|db| db.save_note(&project_id, &content))
+            .map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-fn open_todo(project_path: String, file: String, line: usize) -> Result<(), String> {
-    let root = Path::new(&project_path);
-    if !root.is_dir() {
-        return Err(format!("项目目录不存在: {}", project_path));
-    }
-    let rel = Path::new(&file);
-    let safe_rel = !file.trim().is_empty()
-        && !file.contains(':')
-        && !rel.is_absolute()
-        && rel
-            .components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
-    if !safe_rel {
-        return Err(format!("非法的相对文件路径: {}", file));
-    }
-
-    let root_canon = std::fs::canonicalize(root).map_err(|e| format!("无法解析项目目录: {}", e))?;
-    let abs = std::fs::canonicalize(root_canon.join(rel))
-        .map_err(|e| format!("目标文件不存在或无法访问: {}", e))?;
-    if !abs.starts_with(&root_canon) || !abs.is_file() {
-        return Err(format!("目标文件不在项目目录内或不是文件: {}", file));
-    }
-    let abs_clean = regular_path(&abs.to_string_lossy());
-    let locator = format!("{}:{}", abs_clean, line);
-
-    #[cfg(windows)]
-    {
-        if let Ok(editor) = std::env::var("PULSEBOARD_EDITOR") {
-            if spawn_editor(editor.trim(), &locator) {
-                return Ok(());
-            }
-        }
-        for candidate in ["code -g", "code.cmd -g"] {
-            if spawn_editor(candidate, &locator) {
-                return Ok(());
-            }
-        }
-        std::process::Command::new("explorer")
-            .arg(format!("/select,\"{}\"", abs_clean))
-            .spawn()
-            .map_err(|e| format!("无法打开文件位置: {}", e))?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(editor) = std::env::var("PULSEBOARD_EDITOR") {
-            let mut parts = split_command_line(editor.trim());
-            if !parts.is_empty() && !parts[0].is_empty() {
-                let program = parts.remove(0);
-                if std::process::Command::new(program)
-                    .args(&parts)
-                    .arg(&locator)
-                    .spawn()
-                    .is_ok()
-                {
-                    return Ok(());
-                }
-            }
-        }
-        let parent = abs.parent().unwrap_or(&root_canon);
-        std::process::Command::new("xdg-open")
-            .arg(parent)
-            .spawn()
-            .map_err(|e| format!("无法打开文件位置: {}", e))?;
-        Ok(())
-    }
+async fn open_todo(project_path: String, file: String, line: usize) -> Result<(), String> {
+    run_command("open_todo_failed", move || {
+        editor::open_todo(&project_path, &file, line)
+    })
+    .await
 }
 
 #[tauri::command]
 async fn get_ai_status() -> Result<AiStatus, String> {
-    tauri::async_runtime::spawn_blocking(|| ai_status(&load_config().ai))
-        .await
-        .map_err(|e| format!("检测本地 AI 失败: {e}"))
+    run_command("get_ai_status_failed", || Ok(ai_status(&load_config()?.ai))).await
 }
 
 #[tauri::command]
 async fn start_ai_model() -> Result<AiStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let config = load_config().ai;
-        ensure_server(&config)
-    })
-    .await
-    .map_err(|e| format!("启动本地模型任务执行失败: {}", e))?
+    run_command("start_ai_failed", || ensure_server(&load_config()?.ai)).await
 }
 
 #[tauri::command]
 async fn stop_ai_model() -> Result<AiStatus, String> {
-    tauri::async_runtime::spawn_blocking(stop_server)
-        .await
-        .map_err(|e| format!("停止本地模型失败: {e}"))?
+    run_command("stop_ai_failed", stop_server).await
 }
 
 #[tauri::command]
-fn update_ai_config(ai: AiConfig) -> Result<AiConfig, String> {
-    let mut config = load_config();
-    let ai = if ai.enabled {
-        validate_config(&ai)?;
-        ai
-    } else {
-        // Disabling must also work with outdated settings. Keep the saved
-        // parameters and validate them when inference is enabled again.
-        AiConfig {
-            enabled: false,
-            ..config.ai.clone()
+async fn update_ai_config(ai: AiConfig) -> Result<AiConfig, String> {
+    run_command("update_ai_config_failed", move || {
+        let mut edit = ConfigEdit::begin()?;
+        let ai = if ai.enabled {
+            validate_config(&ai)?;
+            ai
+        } else {
+            // Disabling must also work with outdated settings.
+            AiConfig {
+                enabled: false,
+                ..edit.config.ai.clone()
+            }
+        };
+        let restart_required = edit.config.ai != ai;
+        edit.config.ai = ai.clone();
+        edit.save()?;
+        if restart_required {
+            cleanup_on_exit();
         }
-    };
-    // Notes are authoritative in SQLite; never let a stale frontend config wipe them.
-    let db = Database::open_default().map_err(|e| e.to_string())?;
-    let restart_required = config.ai != ai;
-    config.notes = db.load_notes().map_err(|e| e.to_string())?;
-    config.ai = ai.clone();
-    save_config(&config).map_err(|e| e.to_string())?;
-    if restart_required {
-        cleanup_on_exit();
-    }
-    Ok(ai)
+        Ok(ai)
+    })
+    .await
 }
 
 // The local server has one generation slot. Bind cancellation to the exact
@@ -482,8 +337,8 @@ async fn ai_analyze_project(
     active: tauri::State<'_, ActiveAnalysis>,
 ) -> Result<AiAnalysis, String> {
     let control = active.register(on_delta.id())?;
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let config = load_config().ai;
+    let result = run_command("ai_analysis_failed", move || {
+        let config = load_config()?.ai;
         stream_project(&config, &project_id, &control, |delta| {
             on_delta
                 .send(delta.to_owned())
@@ -492,10 +347,22 @@ async fn ai_analyze_project(
     })
     .await;
     active.0.lock().unwrap_or_else(|e| e.into_inner()).take();
-    result.map_err(|e| format!("AI 分析任务执行失败: {e}"))?
+    result
+}
+
+fn directory_overrides(dir: &Path) -> AppDirectoriesOverride {
+    AppDirectoriesOverride::Directories(AppDirectoryOverrides {
+        config: Some(dir.to_owned()),
+        data: Some(dir.to_owned()),
+        local_data: Some(dir.join("webview")),
+        cache: Some(dir.join("webcache")),
+        log: Some(dir.join("logs")),
+    })
 }
 
 fn main() {
+    let mut context = tauri::generate_context!();
+    context.config_mut().app.app_directories_override = Some(directory_overrides(&cache_dir()));
     tauri::Builder::default()
         .manage(ActiveAnalysis::default())
         .plugin(tauri_plugin_dialog::init())
@@ -506,17 +373,13 @@ fn main() {
         })
         .setup(|app| {
             ensure_cache_dir().map_err(|e| e.to_string())?;
-            if !pulseboard_core::core::paths::rules_path().exists() {
-                save_rules(&load_rules()).map_err(|e| e.to_string())?;
+            if !rules_path().try_exists()? {
+                save_rules(&RuleConfig::default())?;
             }
             if let Some(warning) = system_drive_warning() {
                 eprintln!("{}", warning);
             }
-            let webview_data = cache_dir().join("webview");
-            let config = app.config().app.windows[0].clone();
-            WebviewWindowBuilder::from_config(app.handle(), &config)?
-                .data_directory(webview_data)
-                .build()?;
+            window_state::create(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -537,13 +400,13 @@ fn main() {
             ai_analyze_project,
             cancel_ai_analysis
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("Pulseboard 启动失败");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{split_command_line, ActiveAnalysis};
+    use super::*;
 
     #[test]
     fn stale_cancel_does_not_target_another_analysis() {
@@ -556,23 +419,51 @@ mod tests {
     }
 
     #[test]
-    fn split_command_line_handles_quotes_and_args() {
-        assert_eq!(
-            split_command_line(r#""C:\Program Files\VS Code\Code.exe" -g --wait"#),
-            vec![
-                r"C:\Program Files\VS Code\Code.exe".to_string(),
-                "-g".to_string(),
-                "--wait".to_string(),
-            ]
-        );
-        assert_eq!(
-            split_command_line(r#"C:\tools\editor.exe --flag="a b""#),
-            vec![r"C:\tools\editor.exe".to_string(), "--flag=a b".to_string(),]
-        );
-        assert_eq!(
-            split_command_line(r#"  "code.cmd" -g  "#),
-            vec!["code.cmd", "-g"]
-        );
-        assert!(split_command_line("   ").is_empty());
+    fn settings_validate_intervals_and_preserve_independent_fields() {
+        let mut current = AppConfig::default();
+        let previous = current.clone();
+        current.ai.enabled = true;
+        current.notes.insert("id".into(), "new".into());
+        let mut config = previous.clone();
+        for seconds in [1, 9, 86_401, u64::MAX] {
+            config.refresh_interval_sec = seconds;
+            assert!(apply_settings(&mut current, config.clone(), Some(&previous)).is_err());
+            assert_eq!(current.refresh_interval_sec, previous.refresh_interval_sec);
+        }
+        for seconds in [0, 10, 86_400] {
+            let baseline = current.clone();
+            config.refresh_interval_sec = seconds;
+            apply_settings(&mut current, config.clone(), Some(&baseline)).unwrap();
+            assert_eq!(current.refresh_interval_sec, seconds);
+            assert!(current.ai.enabled);
+            assert_eq!(current.notes["id"], "new");
+        }
+    }
+
+    #[test]
+    fn rejects_edits_based_on_stale_roots_or_ignore_rules() {
+        let baseline = AppConfig::default();
+        let mut current = baseline.clone();
+        current.roots.push("CLI".into());
+        assert!(apply_settings(&mut current, baseline.clone(), Some(&baseline)).is_err());
+        assert_eq!(current.roots, ["CLI"]);
+        let mut current = baseline.clone();
+        current.ignore.names.push("temp".into());
+        assert!(apply_settings(&mut current, baseline.clone(), Some(&baseline)).is_err());
+        assert_eq!(current.ignore.names, ["temp"]);
+    }
+
+    #[test]
+    fn all_desktop_directories_follow_the_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let AppDirectoriesOverride::Directories(paths) = directory_overrides(dir) else {
+            panic!("expected individual directory overrides");
+        };
+        assert_eq!(paths.config.as_deref(), Some(dir));
+        assert_eq!(paths.data.as_deref(), Some(dir));
+        assert_eq!(paths.local_data, Some(dir.join("webview")));
+        assert_eq!(paths.cache, Some(dir.join("webcache")));
+        assert_eq!(paths.log, Some(dir.join("logs")));
     }
 }

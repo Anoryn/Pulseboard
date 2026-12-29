@@ -2,8 +2,8 @@
 //!
 //! Every subprocess runs `git -C <path> --no-optional-locks ...` with
 //! `GIT_OPTIONAL_LOCKS=0` and `GIT_CONFIG_NOSYSTEM=1`, a 5-second timeout,
-//! hidden console window on Windows, and stderr discarded. Any failure is
-//! silently degraded to default values; the scanned repository is never
+//! hidden console window on Windows, and stderr discarded. Failures are
+//! reported to the scanner without leaking paths or stderr. The repository is never
 //! modified (no index refresh writes, no config writes, no git mutating verbs).
 
 use crate::core::model::{CommitItem, GitInfo};
@@ -33,6 +33,13 @@ pub(crate) fn run_git(path: &Path, args: &[&str]) -> Option<String> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // A GUI/CLI launched from a Git hook may inherit a different worktree.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         // Never climb into an ancestor repository (e.g. when fixtures or a
         // project live inside another git working tree).
         .env("GIT_CEILING_DIRECTORIES", path.parent().unwrap_or(path))
@@ -135,9 +142,9 @@ fn parse_status(text: &str) -> StatusInfo {
                 }
                 _ => {}
             }
-        } else if !line.trim().is_empty() {
-            // Every non-header line in porcelain v2 (including `? <path>` for
-            // untracked files with -uall) represents one dirty path.
+        } else if matches!(line.as_bytes(), [b'1' | b'2' | b'u' | b'?', b' ', ..]) {
+            // Without -z, a type 2 rename/copy is ONE record containing both
+            // names separated by a tab. Ignored paths (!) are not changes.
             out.dirty_files += 1;
         }
     }
@@ -165,6 +172,10 @@ fn parse_last_commit(text: &str) -> (Option<i64>, Option<String>) {
 /// `log --since=30.days` walk covers both the 30-day commit count and the newest
 /// commit. Fallback calls handle older git versions, stale repos and unborn HEAD.
 pub fn collect_git(project_path: &Path) -> GitInfo {
+    collect_git_with_diagnostic(project_path).0
+}
+
+pub(crate) fn collect_git_with_diagnostic(project_path: &Path) -> (GitInfo, Option<&'static str>) {
     let status_text = match run_git(
         project_path,
         &[
@@ -176,12 +187,7 @@ pub fn collect_git(project_path: &Path) -> GitInfo {
         ],
     ) {
         Some(text) => text,
-        None => {
-            return GitInfo {
-                is_repo: false,
-                ..Default::default()
-            }
-        }
+        None => return (GitInfo::default(), Some("Git 状态读取失败或超时")),
     };
 
     let status = parse_status(&status_text);
@@ -209,15 +215,17 @@ pub fn collect_git(project_path: &Path) -> GitInfo {
     }
 
     // An unborn HEAD (`(initial)` / all-zero OID) has no commits to inspect.
-    if info.head_hash.is_some() {
+    let mut incomplete = false;
+    if let Some(head) = info.head_hash.as_deref() {
         match run_git(
             project_path,
             &[
                 "log",
                 "--since=30.days",
                 "--no-show-signature",
+                "--no-notes",
                 "--format=%ct%x1f%s",
-                "HEAD",
+                head,
             ],
         ) {
             Some(out) => {
@@ -227,9 +235,10 @@ pub fn collect_git(project_path: &Path) -> GitInfo {
                     let (time, message) = parse_last_commit(first);
                     info.last_commit_time = time;
                     info.last_commit_message = message;
-                } else if let Some(out) =
-                    run_git(project_path, &["log", "-1", "--format=%ct%x1f%s"])
-                {
+                } else if let Some(out) = run_git(
+                    project_path,
+                    &["log", "-1", "--no-notes", "--format=%ct%x1f%s", head],
+                ) {
                     // Newest commit is older than 30 days.
                     let (time, message) = parse_last_commit(&out);
                     info.last_commit_time = time;
@@ -238,33 +247,41 @@ pub fn collect_git(project_path: &Path) -> GitInfo {
             }
             None => {
                 // Fallback for git versions lacking `--no-show-signature`.
-                if let Some(out) = run_git(project_path, &["log", "-1", "--format=%ct%x1f%s"]) {
+                if let Some(out) = run_git(
+                    project_path,
+                    &["log", "-1", "--no-notes", "--format=%ct%x1f%s", head],
+                ) {
                     let (time, message) = parse_last_commit(&out);
                     info.last_commit_time = time;
                     info.last_commit_message = message;
                 }
-                if let Some(out) = run_git(
+                if let Some(count) = run_git(
                     project_path,
-                    &["rev-list", "--count", "--since=30.days", "HEAD"],
-                ) {
-                    info.commits_30d = out.trim().parse::<usize>().unwrap_or(0);
+                    &["rev-list", "--count", "--since=30.days", head],
+                )
+                .and_then(|out| out.trim().parse::<usize>().ok())
+                {
+                    info.commits_30d = count;
+                } else {
+                    incomplete = true;
                 }
             }
         }
+        incomplete |= info.last_commit_time.is_none();
     }
 
-    info
+    (info, incomplete.then_some("Git 提交记录读取不完整"))
 }
 
 /// Parses `log -n <limit> --format=%H%x1f%h%x1f%an%x1f%ct%x1f%s` output.
-/// Returns an empty vec if any line is malformed, so callers never see partial data.
+/// The subject may itself contain a unit separator. Skip only malformed records.
 fn parse_commits(text: &str) -> Vec<CommitItem> {
     let mut items = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() {
             continue;
         }
-        let mut parts = line.split('\x1f');
+        let mut parts = line.splitn(5, '\x1f');
         let full_hash = parts.next().unwrap_or("");
         let hash = parts.next().unwrap_or("");
         let author = parts.next().unwrap_or("");
@@ -272,12 +289,11 @@ fn parse_commits(text: &str) -> Vec<CommitItem> {
             .next()
             .and_then(|s| s.trim_end_matches('\r').parse::<i64>().ok());
         let message = parts.next();
-        let has_extra = parts.next().is_some();
         let (Some(time), Some(message)) = (time, message) else {
-            return Vec::new();
+            continue;
         };
-        if has_extra || full_hash.is_empty() || hash.is_empty() {
-            return Vec::new();
+        if full_hash.is_empty() || hash.is_empty() {
+            continue;
         }
         items.push(CommitItem {
             hash: hash.to_string(),
@@ -291,7 +307,7 @@ fn parse_commits(text: &str) -> Vec<CommitItem> {
 }
 
 /// Returns the most recent commits (newest first) without modifying the repo.
-/// `limit` is clamped to `1..=50`; non-git dirs, empty repos and parse errors
+/// `limit` is clamped to `1..=50`; non-git dirs and empty repos
 /// all degrade to an empty vec.
 pub fn recent_commits(project_path: &Path, limit: usize) -> Vec<CommitItem> {
     let limit = limit.clamp(1, 50);
@@ -305,13 +321,17 @@ pub fn recent_commits(project_path: &Path, limit: usize) -> Vec<CommitItem> {
             "-n",
             &limit_str,
             "--no-show-signature",
+            "--no-notes",
             format,
             "HEAD",
         ],
     ) {
         Some(out) => out,
         // Fallback for git versions lacking `--no-show-signature`.
-        None => match run_git(project_path, &["log", "-n", &limit_str, format, "HEAD"]) {
+        None => match run_git(
+            project_path,
+            &["log", "-n", &limit_str, "--no-notes", format, "HEAD"],
+        ) {
             Some(out) => out,
             None => return Vec::new(),
         },
@@ -412,6 +432,47 @@ mod tests {
     }
 
     #[test]
+    fn porcelain_v2_rename_is_one_record_and_one_change() {
+        let dir = fixture_repo();
+        let root = dir.path();
+        run_fixture_git(root, &["config", "--local", "status.renames", "true"]);
+        fs::write(root.join("old.txt"), "tracked\n").unwrap();
+        run_fixture_git(root, &["add", "old.txt"]);
+        run_fixture_git(root, &["commit", "-q", "-m", "before rename"]);
+        run_fixture_git(root, &["mv", "old.txt", "new file.txt"]);
+        let raw = run_git(root, &["status", "--porcelain=v2", "-uall"]).unwrap();
+        assert_eq!(raw.lines().count(), 1, "{raw}");
+        assert!(
+            raw.starts_with("2 ") && raw.contains("new file.txt\told.txt"),
+            "{raw}"
+        );
+        assert_eq!(collect_git(root).dirty_files, 1);
+        assert_eq!(
+            parse_status("1 M. path\n2 C. target\tsource\nu UU path\n? untracked\n! ignored\n")
+                .dirty_files,
+            4
+        );
+    }
+
+    #[test]
+    fn commit_subject_preserves_unit_separator_and_bad_rows_are_isolated() {
+        let dir = fixture_repo();
+        let subject = "中文\x1ftitle\x1fend";
+        commit_at(dir.path(), "first", 1_700_000_000);
+        commit_at(dir.path(), subject, 1_700_000_060);
+        let items = recent_commits(dir.path(), 5);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].message, subject);
+        assert_eq!(items[1].message, "first");
+        assert_eq!(
+            collect_git(dir.path()).last_commit_message.as_deref(),
+            Some(subject)
+        );
+        let mixed = "malformed\nab12\x1fab\x1fA\x1f123\x1fok\ninvalid\n";
+        assert_eq!(parse_commits(mixed)[0].message, "ok");
+    }
+
+    #[test]
     fn collects_commit_stash_untracked_and_counts() {
         let dir = fixture_repo();
         fs::write(dir.path().join("tracked.txt"), "v1\n").unwrap();
@@ -423,9 +484,9 @@ mod tests {
         run_fixture_git(dir.path(), &["stash", "push", "-q", "-m", "wip"]);
         fs::write(dir.path().join("untracked.txt"), "new\n").unwrap();
 
-        let before = chrono::Utc::now().timestamp();
+        let before = time::UtcDateTime::now().unix_timestamp();
         let info = collect_git(dir.path());
-        let after = chrono::Utc::now().timestamp();
+        let after = time::UtcDateTime::now().unix_timestamp();
 
         assert!(info.is_repo);
         assert_eq!(info.branch.as_deref(), Some("main"));

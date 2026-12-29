@@ -76,6 +76,7 @@ export const ProjectList = memo(function ProjectList({
                 </td>
                 <td>
                   <StatusBadge status={assessment.status} label={assessment.status_label} />
+                  {project.error && <div className="drawer-error-text">信息不完整</div>}
                 </td>
                 <td className="cell-reason" title={assessment.reasons.join('；')}>
                   {assessment.reasons[0] ?? '暂无异常'}

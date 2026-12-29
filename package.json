@@ -7,7 +7,10 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "audit:deps": "pnpm audit --registry=https://registry.npmjs.org && cargo audit --file src-tauri/Cargo.lock --deny warnings",
+    "build:e2e": "cargo build --manifest-path src-tauri/Cargo.toml --release --features e2e --bin pulseboard --target-dir src-tauri/target/e2e",
+    "test:e2e": "node tests/drawer-smoke.cjs"
   },
   "dependencies": {
     "react": "^19.0.0",
@@ -19,6 +22,7 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.0",
+    "playwright-core": "1.66.1",
     "typescript": "^5.7.0",
     "vite": "^6.0.0"
   }

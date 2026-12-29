@@ -1,5 +1,13 @@
 import { useState } from 'react';
-import { errorMessage, pickProjectFolder, type AppConfig, type DashboardData } from '../lib/api';
+import {
+  errorMessage,
+  INTERVAL_ERROR,
+  INTERVAL_WARNING,
+  pickProjectFolder,
+  validRefreshInterval,
+  type AppConfig,
+  type DashboardData,
+} from '../lib/api';
 import { formatInterval, normalizeInputPath } from '../lib/format';
 import {
   IconAlert,
@@ -34,7 +42,7 @@ export function RootSettings({ data, warnings, onSaveConfig, onReveal }: RootSet
   const { roots, ignore: { names, paths } } = config;
   const [intervalDraft, setIntervalDraft] = useState<string | null>(null);
   const interval = intervalDraft ?? String(config.refresh_interval_sec);
-  const intervalChanged = interval !== String(config.refresh_interval_sec);
+  const intervalChanged = interval !== String(config.refresh_interval_sec) || warnings.includes(INTERVAL_WARNING);
 
   const [rootInput, setRootInput] = useState('');
   const [nameInput, setNameInput] = useState('');
@@ -166,8 +174,8 @@ export function RootSettings({ data, warnings, onSaveConfig, onReveal }: RootSet
   const saveInterval = async () => {
     if (!intervalChanged) return;
     const parsed = Number(interval);
-    if (!interval.trim() || !Number.isInteger(parsed) || (parsed !== 0 && parsed < 10) || parsed > 86400) {
-      showError('interval', '请输入 10 到 86400 之间的整数秒，或设为 0 关闭定时刷新。');
+    if (!interval.trim() || !validRefreshInterval(parsed)) {
+      showError('interval', INTERVAL_ERROR);
       return;
     }
     const ok = await persist('interval', { ...config, refresh_interval_sec: parsed }, '刷新间隔已保存');

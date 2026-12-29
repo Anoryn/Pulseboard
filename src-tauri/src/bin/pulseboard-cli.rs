@@ -1,7 +1,9 @@
 use pulseboard_core::core::model::IgnoreConfig;
 use pulseboard_core::core::paths::{
-    cache_dir, config_path, load_config, normalize_path, save_config, system_drive_warning,
+    begin_scan, cache_dir, config_path, load_config, normalize_path, rules_path,
+    system_drive_warning, ConfigEdit,
 };
+use pulseboard_core::core::rules::read_rules_from;
 use pulseboard_core::core::scanner::scan_with_config;
 
 fn main() {
@@ -13,12 +15,25 @@ fn main() {
         &args[1..]
     };
 
-    let result = match command {
+    let result = run(command, rest);
+    if let Err(e) = result {
+        eprintln!("错误: {}", e);
+        std::process::exit(1);
+    }
+}
+
+fn run(command: &str, rest: &[String]) -> Result<(), String> {
+    match command {
         "scan" => cmd_scan(rest),
         "roots" => cmd_roots(rest),
         "ignore" => cmd_ignore(rest),
         "config" => {
-            let cfg = load_config();
+            let mut cfg = load_config()?;
+            cfg.rules = read_rules_from(&rules_path()).map_err(|e| format!("无法读取规则：{e}"))?;
+            // A non-GUI CLI has no SQLite dependency. Do not present an old
+            // config.json note mirror as the current dashboard.
+            let mut cfg = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
+            cfg.as_object_mut().unwrap().remove("notes");
             if let Some(w) = system_drive_warning() {
                 eprintln!("{}", w);
             }
@@ -38,11 +53,6 @@ fn main() {
             Ok(())
         }
         other => Err(format!("未知命令: {}（使用 help 查看用法）", other)),
-    };
-
-    if let Err(e) = result {
-        eprintln!("错误: {}", e);
-        std::process::exit(1);
     }
 }
 
@@ -84,22 +94,26 @@ fn has_flag(rest: &[String], flag: &str) -> bool {
 }
 
 fn cmd_scan(rest: &[String]) -> Result<(), String> {
-    let mut config = load_config();
+    let _scan = begin_scan()?;
     let cli_roots = values(rest, "--root");
+    let mut config = if !cli_roots.is_empty() && has_flag(rest, "--save-roots") {
+        let mut edit = ConfigEdit::begin()?;
+        edit.config.roots = cli_roots
+            .iter()
+            .map(|r| normalize_path(std::path::Path::new(r)))
+            .collect();
+        edit.save()?;
+        edit.config
+    } else {
+        let mut config = load_config()?;
+        if !cli_roots.is_empty() {
+            config.roots = cli_roots;
+        }
+        config
+    };
+    // One-off scan exclusions do not change the saved ignore list.
     config.ignore.paths.extend(values(rest, "--ignore-path"));
     config.ignore.names.extend(values(rest, "--ignore-name"));
-
-    if !cli_roots.is_empty() {
-        config.roots = cli_roots;
-        if has_flag(rest, "--save-roots") {
-            config.roots = config
-                .roots
-                .iter()
-                .map(|r| normalize_path(std::path::Path::new(r)))
-                .collect();
-            save_config(&config).map_err(|e| e.to_string())?;
-        }
-    }
     let result = scan_with_config(&config, !has_flag(rest, "--full"));
     let pretty = has_flag(rest, "--pretty");
     let json = if pretty {
@@ -119,20 +133,24 @@ fn cmd_scan(rest: &[String]) -> Result<(), String> {
 }
 
 fn cmd_roots(rest: &[String]) -> Result<(), String> {
-    let mut config = load_config();
     let sub = rest.first().map(|s| s.as_str()).unwrap_or("list");
+    if sub == "list" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&load_config()?.roots).unwrap()
+        );
+        return Ok(());
+    }
+    let mut edit = ConfigEdit::begin()?;
     match sub {
-        "list" => {
-            println!("{}", serde_json::to_string_pretty(&config.roots).unwrap());
-        }
         "add" => {
             let target = rest
                 .get(1)
                 .ok_or_else(|| "roots add 需要目录参数".to_string())?;
             let norm = normalize_path(std::path::Path::new(target));
-            if !config.roots.contains(&norm) {
-                config.roots.push(norm.clone());
-                save_config(&config).map_err(|e| e.to_string())?;
+            if !edit.config.roots.contains(&norm) {
+                edit.config.roots.push(norm.clone());
+                edit.save()?;
             }
             println!("已添加根目录: {}", norm);
         }
@@ -141,8 +159,8 @@ fn cmd_roots(rest: &[String]) -> Result<(), String> {
                 .get(1)
                 .ok_or_else(|| "roots remove 需要目录参数".to_string())?;
             let norm = normalize_path(std::path::Path::new(target));
-            config.roots.retain(|r| r != &norm);
-            save_config(&config).map_err(|e| e.to_string())?;
+            edit.config.roots.retain(|r| r != &norm);
+            edit.save()?;
             println!("已移除根目录: {}", norm);
         }
         _ => return Err(format!("未知 roots 子命令: {}", sub)),
@@ -151,18 +169,21 @@ fn cmd_roots(rest: &[String]) -> Result<(), String> {
 }
 
 fn cmd_ignore(rest: &[String]) -> Result<(), String> {
-    let mut config = load_config();
     let sub = rest.first().map(|s| s.as_str()).unwrap_or("list");
+    if sub == "list" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&load_config()?.ignore).unwrap()
+        );
+        return Ok(());
+    }
+    let mut edit = ConfigEdit::begin()?;
     let mut changed = false;
     match sub {
-        "list" => {
-            println!("{}", serde_json::to_string_pretty(&config.ignore).unwrap());
-            return Ok(());
-        }
         "add-path" | "remove-path" => {
             let target = rest.get(1).ok_or_else(|| format!("{} 需要路径参数", sub))?;
             let norm = normalize_path(std::path::Path::new(target));
-            let IgnoreConfig { paths, .. } = &mut config.ignore;
+            let IgnoreConfig { paths, .. } = &mut edit.config.ignore;
             if sub == "add-path" {
                 if !paths.contains(&norm) {
                     paths.push(norm);
@@ -176,7 +197,7 @@ fn cmd_ignore(rest: &[String]) -> Result<(), String> {
         }
         "add-name" | "remove-name" => {
             let name = rest.get(1).ok_or_else(|| format!("{} 需要名称参数", sub))?;
-            let IgnoreConfig { names, .. } = &mut config.ignore;
+            let IgnoreConfig { names, .. } = &mut edit.config.ignore;
             if sub == "add-name" {
                 if !names.contains(name) {
                     names.push(name.clone());
@@ -191,8 +212,11 @@ fn cmd_ignore(rest: &[String]) -> Result<(), String> {
         _ => return Err(format!("未知 ignore 子命令: {}", sub)),
     }
     if changed {
-        save_config(&config).map_err(|e| e.to_string())?;
+        edit.save()?;
     }
-    println!("{}", serde_json::to_string_pretty(&config.ignore).unwrap());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&edit.config.ignore).unwrap()
+    );
     Ok(())
 }

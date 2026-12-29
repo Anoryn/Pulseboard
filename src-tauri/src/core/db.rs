@@ -2,14 +2,16 @@
 
 use super::model::{DashboardProject, ProjectAssessment, ProjectInfo, ProjectStatus, TodoItem};
 use super::paths::{db_path, ensure_cache_dir};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
+    #[error("不支持的数据库版本 {0}，请使用与数据匹配的 Pulseboard 版本")]
+    UnsupportedVersion(i32),
     #[error("SQLite 错误: {0}")]
     Sql(#[from] rusqlite::Error),
     #[error("IO 错误: {0}")]
@@ -21,7 +23,11 @@ pub struct Database {
     conn: Connection,
 }
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
+
+// Keep v1 columns for older binaries. Both the indexed projection and JSON
+// are generated from the same objects in a single snapshot transaction.
+const SCHEMA_V2: &str = "CREATE INDEX IF NOT EXISTS projects_score_desc ON projects(score DESC);";
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -78,13 +84,28 @@ fn default_assessment() -> ProjectAssessment {
     }
 }
 
-fn migrate(conn: &Connection) -> Result<(), DbError> {
+fn schema_version(conn: &Connection) -> Result<i32, DbError> {
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version < 1 {
-        conn.execute_batch(SCHEMA_V1)?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    if !(0..=SCHEMA_VERSION).contains(&version) {
+        return Err(DbError::UnsupportedVersion(version));
     }
-    // Future schema versions can be applied here as incremental steps.
+    Ok(version)
+}
+
+fn migrate(conn: &mut Connection) -> Result<(), DbError> {
+    if schema_version(conn)? == SCHEMA_VERSION {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // A second process may have completed migration while we waited.
+    let current = schema_version(&tx)?;
+    for (version, sql) in [(1, SCHEMA_V1), (2, SCHEMA_V2)] {
+        if version > current {
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", version)?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -95,17 +116,53 @@ impl Database {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let conn = Connection::open(path)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
-        )?;
-        migrate(&conn)?;
+        let mut conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(15))?;
+        schema_version(&conn)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
+        migrate(&mut conn)?;
         Ok(Self { conn })
     }
 
     pub fn open_default() -> Result<Self, DbError> {
         ensure_cache_dir()?;
-        Self::open(&db_path())
+        let db = Self::open(&db_path())?;
+        if !db.legacy_notes_imported()? {
+            // Invalid configuration must never mark the import as complete.
+            let config = super::paths::read_config()?.0;
+            db.import_legacy_notes(&config.notes)?;
+        }
+        Ok(db)
+    }
+
+    fn legacy_notes_imported(&self) -> Result<bool, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key = 'legacy_notes_imported')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Import only missing non-empty notes once. The marker and writes share a
+    /// transaction so a crash or a later explicit deletion cannot cause replay.
+    fn import_legacy_notes(&self, notes: &HashMap<String, String>) -> Result<(), DbError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('legacy_notes_imported', '1')
+             ON CONFLICT(key) DO NOTHING",
+            [],
+        )? != 0
+        {
+            for (id, content) in notes.iter().filter(|(_, value)| !value.is_empty()) {
+                tx.execute(
+                    "INSERT INTO notes (project_id, content, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(project_id) DO NOTHING",
+                    rusqlite::params![id, content, now_secs()],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Atomically replaces all projects, updates `meta.last_scan_at`, and leaves `notes` intact.
@@ -138,8 +195,7 @@ impl Database {
         rows: impl Iterator<Item = (&'a ProjectInfo, &'a ProjectAssessment)>,
     ) -> Result<(), DbError> {
         let mut scanned_at = None;
-        // `&self` API: caller owns the Database and does not share the connection across threads.
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM projects", [])?;
         {
             let mut stmt = tx.prepare(
@@ -174,21 +230,27 @@ impl Database {
 
     /// Returns projects sorted by assessment score descending; corrupt rows are skipped.
     pub fn load_snapshot(&self) -> Result<Vec<DashboardProject>, DbError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT data_json, assessment_json FROM projects ORDER BY score DESC")?;
+        Ok(self.read_snapshot()?.0)
+    }
+
+    /// Pin both rows and timestamp to one WAL read snapshot.
+    pub fn read_snapshot(&self) -> Result<(Vec<DashboardProject>, Option<i64>, usize), DbError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let last_scan = self.last_scan_at()?;
+        let mut skipped = 0;
+        let mut stmt =
+            tx.prepare("SELECT data_json, assessment_json FROM projects ORDER BY score DESC")?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut result = Vec::new();
         for row in rows {
-            let Ok((data_json, assessment_json)) = row else {
-                continue;
-            };
+            let (data_json, assessment_json) = row?;
             let (Some(project), Some(assessment)) = (
                 decode_json::<ProjectInfo>(&data_json),
                 decode_json::<ProjectAssessment>(&assessment_json),
             ) else {
+                skipped += 1;
                 continue;
             };
             result.push(DashboardProject {
@@ -196,7 +258,9 @@ impl Database {
                 assessment,
             });
         }
-        Ok(result)
+        drop(stmt);
+        tx.commit()?;
+        Ok((result, last_scan, skipped))
     }
 
     /// Project details are indexed by id. A single insight needs no other snapshots or notes.
@@ -418,6 +482,140 @@ mod tests {
     }
 
     #[test]
+    fn migration_from_v1_preserves_snapshot_notes_and_adds_score_index() {
+        let db = TempDb::new("migrate");
+        let project = sample_project("a", "alpha", 1_700_000_123);
+        {
+            let old = Database {
+                conn: Connection::open(&db.path).unwrap(),
+            };
+            old.conn.execute_batch(SCHEMA_V1).unwrap();
+            old.conn.pragma_update(None, "user_version", 1).unwrap();
+            old.save_snapshot(std::slice::from_ref(&project), &[])
+                .unwrap();
+            old.save_note("a", "saved in SQLite").unwrap();
+        }
+        let current = Database::open(&db.path).unwrap();
+        assert_eq!(schema_version(&current.conn).unwrap(), SCHEMA_VERSION);
+        let (rows, scanned_at, skipped) = current.read_snapshot().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_json_eq(&rows[0].project, &project);
+        assert_eq!(scanned_at, Some(project.scanned_at));
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            current.load_note("a").unwrap().as_deref(),
+            Some("saved in SQLite")
+        );
+        let plan: String = current.conn.query_row(
+            "EXPLAIN QUERY PLAN SELECT data_json, assessment_json FROM projects ORDER BY score DESC",
+            [], |row| row.get(3),
+        ).unwrap();
+        assert!(plan.contains("projects_score_desc"), "{plan}");
+    }
+
+    #[test]
+    fn open_refuses_future_versions_before_writing() {
+        let db = TempDb::new("future");
+        let conn = Connection::open(&db.path).unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(conn);
+        let before = std::fs::read(&db.path).unwrap();
+        assert!(matches!(
+            Database::open(&db.path),
+            Err(DbError::UnsupportedVersion(_))
+        ));
+        assert_eq!(std::fs::read(&db.path).unwrap(), before);
+    }
+
+    #[test]
+    fn import_legacy_notes_is_atomic_and_never_replays_deleted_notes() {
+        let db = TempDb::new("legacy");
+        let legacy = HashMap::from([
+            ("keep".into(), "stale".into()),
+            ("missing".into(), "from JSON".into()),
+            ("empty".into(), String::new()),
+        ]);
+        {
+            let conn = Database::open(&db.path).unwrap();
+            conn.save_note("keep", "from SQLite").unwrap();
+            conn.conn
+                .execute_batch(
+                    "CREATE TRIGGER fail_import BEFORE INSERT ON notes
+                 WHEN NEW.project_id = 'missing' BEGIN SELECT RAISE(ABORT, 'import failed'); END;",
+                )
+                .unwrap();
+            assert!(conn.import_legacy_notes(&legacy).is_err());
+            assert!(!conn.legacy_notes_imported().unwrap());
+            assert_eq!(conn.load_notes().unwrap().len(), 1);
+            conn.conn.execute_batch("DROP TRIGGER fail_import").unwrap();
+            conn.import_legacy_notes(&legacy).unwrap();
+            assert!(conn.legacy_notes_imported().unwrap());
+            let notes = conn.load_notes().unwrap();
+            assert_eq!(notes.len(), 2);
+            assert_eq!(notes["keep"], "from SQLite");
+            assert_eq!(notes["missing"], "from JSON");
+            conn.save_note("missing", "").unwrap();
+        }
+        let reopened = Database::open(&db.path).unwrap();
+        reopened.import_legacy_notes(&legacy).unwrap();
+        assert_eq!(reopened.load_note("missing").unwrap(), None);
+    }
+
+    #[test]
+    fn wal_readers_keep_previous_snapshot_and_note_writes_wait_for_writer() {
+        let db = TempDb::new("concurrent");
+        let mut writer = Database::open(&db.path).unwrap();
+        let reader = Database::open(&db.path).unwrap();
+        let project = sample_project("a", "alpha", 1_700_000_000);
+        writer
+            .save_snapshot(std::slice::from_ref(&project), &[])
+            .unwrap();
+        let tx = writer
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute("DELETE FROM projects", []).unwrap();
+        let (rows, timestamp, _) = reader.read_snapshot().unwrap();
+        assert_eq!(timestamp, Some(project.scanned_at));
+        assert_eq!(rows.len(), 1);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            sender.send(()).unwrap();
+            reader.save_note("a", "concurrent").unwrap();
+            sender.send(()).unwrap();
+        });
+        receiver.recv().unwrap();
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        tx.rollback().unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            writer.load_note("a").unwrap().as_deref(),
+            Some("concurrent")
+        );
+    }
+
+    #[test]
+    fn failed_snapshot_keeps_previous_rows_and_timestamp() {
+        let db = TempDb::new("rollback");
+        let conn = Database::open(&db.path).unwrap();
+        let project = sample_project("a", "alpha", 1_700_000_123);
+        conn.save_snapshot(std::slice::from_ref(&project), &[])
+            .unwrap();
+        let duplicate = sample_project("b", "beta", 1_700_000_999);
+        assert!(conn
+            .save_snapshot(&[duplicate.clone(), duplicate], &[])
+            .is_err());
+        let (rows, timestamp, _) = conn.read_snapshot().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_json_eq(&rows[0].project, &project);
+        assert_eq!(timestamp, Some(project.scanned_at));
+    }
+
+    #[test]
     fn snapshot_roundtrip_preserves_all_fields_and_order() {
         let db = TempDb::new("roundtrip");
         let conn = Database::open(&db.path).unwrap();
@@ -500,6 +698,7 @@ mod tests {
         conn.save_snapshot(std::slice::from_ref(&p), &[]).unwrap();
         let loaded = conn.load_snapshot().unwrap();
         assert_eq!(loaded.len(), 1);
+        assert_eq!(conn.read_snapshot().unwrap().2, 0);
         assert_json_eq(&loaded[0].project, &p);
         assert_eq!(loaded[0].assessment.status, ProjectStatus::Active);
         assert_eq!(loaded[0].assessment.score, 0);
@@ -606,6 +805,7 @@ mod tests {
 
         let loaded = conn.load_snapshot().unwrap();
         assert_eq!(loaded.len(), 1);
+        assert_eq!(conn.read_snapshot().unwrap().2, 2);
         assert_json_eq(&loaded[0].project, &p);
     }
 }

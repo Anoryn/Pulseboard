@@ -87,7 +87,8 @@ impl ProjectInfo {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct IgnoreConfig {
     /// Exact absolute paths (or directories) to ignore.
     pub paths: Vec<String>,
@@ -96,6 +97,7 @@ pub struct IgnoreConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RuleConfig {
     /// Days without activity before a clean project is considered stalled.
     pub stale_days: u64,

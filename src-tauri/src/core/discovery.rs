@@ -174,14 +174,21 @@ impl ScanFilter {
 }
 
 /// Inspect a single directory's entries only; never reads file contents.
-fn detect_markers(dir: &Path, filter: &ScanFilter) -> Vec<String> {
+fn detect_markers(dir: &Path, filter: &ScanFilter, incomplete: &mut bool) -> Vec<String> {
     let skip = filter.in_dir(dir);
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(_) => return Vec::new(),
+        Err(_) => {
+            *incomplete = true;
+            return Vec::new();
+        }
     };
     let mut markers = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            *incomplete = true;
+            continue;
+        };
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let lower = name.to_lowercase();
@@ -203,7 +210,15 @@ fn detect_markers(dir: &Path, filter: &ScanFilter) -> Vec<String> {
         } else {
             continue;
         };
-        markers.push(marker);
+        let Ok(kind) = entry.file_type() else {
+            *incomplete = true;
+            continue;
+        };
+        // A directory named package.json/README.md is not a manifest. Git
+        // worktrees use a .git file, normal repositories a .git directory.
+        if kind.is_file() || (kind.is_dir() && marker == ".git") {
+            markers.push(marker);
+        }
     }
     markers.sort();
     markers.dedup();
@@ -216,10 +231,15 @@ fn detect_markers(dir: &Path, filter: &ScanFilter) -> Vec<String> {
 /// The outermost project wins, results are deduplicated by canonical path and
 /// sorted deterministically.
 pub fn discover_projects(roots: &[String], ignores: &IgnoreConfig) -> Vec<DiscoveredProject> {
-    discover_filtered(roots, &ScanFilter::new(ignores))
+    discover_filtered(roots, &ScanFilter::new(ignores), &mut Vec::new())
 }
 
-pub(crate) fn discover_filtered(roots: &[String], filter: &ScanFilter) -> Vec<DiscoveredProject> {
+pub(crate) fn discover_filtered(
+    roots: &[String],
+    filter: &ScanFilter,
+    warnings: &mut Vec<String>,
+) -> Vec<DiscoveredProject> {
+    let mut incomplete = false;
     // Process ancestors before descendants so nested roots are skipped cleanly.
     let mut root_dirs: Vec<PathBuf> = roots
         .iter()
@@ -257,7 +277,10 @@ pub(crate) fn discover_filtered(roots: &[String], filter: &ScanFilter) -> Vec<Di
         while let Some(entry_result) = it.next() {
             let entry = match entry_result {
                 Ok(entry) => entry,
-                Err(_) => continue,
+                Err(_) => {
+                    incomplete = true;
+                    continue;
+                }
             };
             if !entry.file_type().is_dir() {
                 continue;
@@ -274,7 +297,7 @@ pub(crate) fn discover_filtered(roots: &[String], filter: &ScanFilter) -> Vec<Di
                 }
             }
 
-            let markers = detect_markers(dir, filter);
+            let markers = detect_markers(dir, filter, &mut incomplete);
             if markers.is_empty() {
                 continue;
             }
@@ -295,6 +318,9 @@ pub(crate) fn discover_filtered(roots: &[String], filter: &ScanFilter) -> Vec<Di
         }
     }
 
+    if incomplete {
+        warnings.push("部分目录无法读取，发现的项目可能不完整。请检查访问权限后重试。".into());
+    }
     found.into_values().collect()
 }
 
@@ -331,8 +357,10 @@ mod tests {
         path
     }
 
+    // Discovery returns canonical paths; Windows drive-letter casing can differ
+    // between tempfile and std::fs::canonicalize, so compare canonical forms.
     fn s(path: &Path) -> String {
-        path.to_string_lossy().to_string()
+        super::canonical_path(path).to_string_lossy().to_string()
     }
 
     fn sorted_paths(projects: &[crate::core::model::DiscoveredProject]) -> Vec<String> {
@@ -391,6 +419,18 @@ mod tests {
         assert_eq!(projects.len(), 1);
         assert_eq!(s(&projects[0].path), s(&outer));
         assert_eq!(projects[0].markers, vec![".git"]);
+    }
+
+    #[test]
+    fn marker_named_directories_do_not_hide_projects_and_git_files_are_valid() {
+        let tmp = temp_root();
+        make_dir(tmp.path(), "README.md");
+        let inner = make_dir(tmp.path(), "package.json/inner");
+        make_file(&inner, ".git");
+        let projects = discover_projects(&[s(tmp.path())], &IgnoreConfig::default());
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].path, inner);
+        assert_eq!(projects[0].markers, [".git"]);
     }
 
     #[test]

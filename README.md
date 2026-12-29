@@ -13,7 +13,7 @@ Pulseboard 是一个运行在 Windows 上的本地项目看板。选中存放代
 
 ## 数据与备份
 
-开发时，数据默认保存在仓库根目录的 `cache/`。独立运行时，数据默认保存在 `pulseboard.exe` 同级的 `cache/`。可在启动前设置环境变量 `PULSEBOARD_CACHE`，指定其他可写目录。
+开发时，数据默认保存在仓库根目录的 `cache/`。独立运行时，数据默认保存在 `pulseboard.exe` 同级的 `cache/`；通过 MSI 安装到 `Program Files` 时，数据保存在 `%LOCALAPPDATA%/Pulseboard/cache`，避免写入系统目录。可在启动前设置环境变量 `PULSEBOARD_CACHE`，统一指定其他可写目录（应用数据与 WebView 目录均随之迁移）。
 
 **备份或迁移前请先退出应用**，再复制整个数据目录。这里存有项目配置、规则、快照和备注。Git 默认忽略仓库根目录的 `cache/`。
 
@@ -37,6 +37,14 @@ pnpm tauri dev
 ```
 
 需要 Windows 安装包时，运行 `pnpm tauri build`。生成的 MSI 位于 `src-tauri/target/release/bundle/msi/`。
+
+桌面回归测试使用独立的临时缓存、项目目录和 WebView2 配置，并构建启用了 `e2e` 特性的专用可执行文件（正式安装包不含该特性）。WebView2 Runtime 154 及以上版本不再接受通过环境变量传入的 `--remote-debugging-port`，因此需由测试二进制显式转发浏览器参数。
+
+```powershell
+pnpm build
+pnpm build:e2e
+pnpm test:e2e -- src-tauri/target/e2e/release/pulseboard.exe
+```
 
 ## 代码导航
 

@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
@@ -25,7 +26,27 @@ const MAX_DEPENDENCIES: usize = 60;
 const MAX_TECH_STACK: usize = 6;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
-const TEST_DIRS: &[&str] = &["tests", "test", "__tests__", "spec"];
+#[derive(Default)]
+pub(super) struct StaticIssues {
+    pub files: bool,
+    pub manifest: bool,
+}
+
+impl StaticIssues {
+    fn is_empty(&self) -> bool {
+        !self.files && !self.manifest
+    }
+}
+
+const TEST_DIRS: &[&str] = &[
+    "test",
+    "tests",
+    "__tests__",
+    "spec",
+    "specs",
+    "__specs__",
+    "e2e",
+];
 
 const LOCK_FILES: &[&str] = &[
     "package-lock.json",
@@ -161,20 +182,56 @@ fn is_text_file(lower: &str) -> bool {
     TEXT_EXTENSIONS.contains(&ext_of_lower(lower))
 }
 
+/// Use case-sensitive suffixes for class names so that Contest.java and
+/// Latest.cs remain ordinary source files.
+fn is_test_marker(name: &std::ffi::OsStr, lower: &str) -> bool {
+    let Some((stem, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    match ext {
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => {
+            matches!(stem, "test" | "tests" | "jest.config" | "vitest.config")
+                || stem.ends_with(".test")
+                || stem.ends_with(".spec")
+                || stem.ends_with("_test")
+                || stem.ends_with("-test")
+                || stem.starts_with("test-")
+        }
+        "py" | "rs" => {
+            matches!(stem, "test" | "tests")
+                || stem.starts_with("test_")
+                || stem.ends_with("_test")
+                || (ext == "rs" && stem.ends_with("_tests"))
+        }
+        "go" => stem.ends_with("_test") && stem.len() > "_test".len(),
+        "rb" => stem.ends_with("_test") || stem.ends_with("_spec"),
+        "c" | "cc" | "cpp" => stem.ends_with("_test") || stem.starts_with("test_"),
+        "java" | "kt" | "cs" | "swift" | "php" => name
+            .to_str()
+            .and_then(|s| s.rsplit_once('.'))
+            .is_some_and(|(class, _)| {
+                class.ends_with("Test") || class.ends_with("Tests") || class.ends_with("Spec")
+            }),
+        "ini" => stem == "pytest",
+        "json" => stem == "jest.config",
+        _ => false,
+    }
+}
+
 fn relative_slash(path: &Path, root: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
     rel.to_string_lossy().replace('\\', "/")
 }
 
-fn read_limited(path: &Path, len: u64) -> Option<String> {
-    if len > MAX_MANIFEST_BYTES {
-        return None;
-    }
-    let bytes = fs::read(path).ok()?;
-    if bytes.contains(&0) {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+// Bound the read itself even when a file grows after directory enumeration.
+fn read_limited(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -218,17 +275,11 @@ fn has_todo_keyword(bytes: &[u8]) -> bool {
     false
 }
 
-fn extract_todos(path: &Path, project_root: &Path, todos: &mut Vec<TodoItem>) {
-    if todos.len() >= MAX_TODOS {
+fn extract_todos(bytes: &[u8], path: &Path, project_root: &Path, todos: &mut Vec<TodoItem>) {
+    if bytes.contains(&0) || !has_todo_keyword(bytes) {
         return;
     }
-    let Ok(bytes) = fs::read(path) else {
-        return;
-    };
-    if bytes.contains(&0) || !has_todo_keyword(&bytes) {
-        return;
-    }
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8_lossy(bytes);
     let re = todo_re();
     let mut rel: Option<String> = None;
     for (idx, line) in text.lines().enumerate() {
@@ -267,11 +318,12 @@ fn clean_py_dep(raw: &str) -> Option<String> {
     }
 }
 
-fn parse_package_json(text: &str, deps: &mut BTreeSet<String>) -> HashSet<String> {
+fn parse_package_json(text: &str, deps: &mut BTreeSet<String>) -> Option<HashSet<String>> {
     let mut names = HashSet::new();
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return names;
-    };
+    let value = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+        text.trim_start_matches('\u{feff}'),
+    )
+    .ok()?;
     for section in ["dependencies", "devDependencies"] {
         if let Some(obj) = value.get(section).and_then(|v| v.as_object()) {
             for key in obj.keys() {
@@ -280,7 +332,7 @@ fn parse_package_json(text: &str, deps: &mut BTreeSet<String>) -> HashSet<String
             }
         }
     }
-    names
+    Some(names)
 }
 
 fn parse_cargo_toml(text: &str, deps: &mut BTreeSet<String>) -> HashSet<String> {
@@ -437,6 +489,7 @@ struct ParsedManifests {
     deps: BTreeSet<String>,
     npm_names: HashSet<String>,
     py_names: HashSet<String>,
+    invalid_npm: bool,
 }
 
 fn parse_manifests(files: &HashMap<String, String>) -> ParsedManifests {
@@ -444,9 +497,13 @@ fn parse_manifests(files: &HashMap<String, String>) -> ParsedManifests {
         deps: BTreeSet::new(),
         npm_names: HashSet::new(),
         py_names: HashSet::new(),
+        invalid_npm: false,
     };
     if let Some(text) = files.get("package.json") {
-        parsed.npm_names = parse_package_json(text, &mut parsed.deps);
+        match parse_package_json(text, &mut parsed.deps) {
+            Some(names) => parsed.npm_names = names,
+            None => parsed.invalid_npm = true,
+        }
     }
     if let Some(text) = files.get("cargo.toml") {
         parse_cargo_toml(text, &mut parsed.deps);
@@ -555,47 +612,21 @@ fn detect_tech_stack(
     stack
 }
 
-/// Collect small root-level manifest files (keyed by lowercase file name).
-fn read_root_files(root: &Path, filter: &ScanFilter) -> (HashMap<String, String>, bool) {
-    let mut files = HashMap::new();
-    let mut has_readme = false;
-    let skip = filter.in_dir(root);
-    let Ok(entries) = fs::read_dir(root) else {
-        return (files, false);
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let lower = name.to_lowercase();
-        if skip(&lower) || !entry.file_type().is_ok_and(|t| t.is_file()) {
-            continue;
-        }
-        if lower.starts_with("readme") {
-            has_readme = true;
-        }
-        if matches!(
-            lower.as_str(),
-            "package.json"
-                | "cargo.toml"
-                | "pyproject.toml"
-                | "requirements.txt"
-                | "go.mod"
-                | "pom.xml"
-                | "build.gradle"
-                | "build.gradle.kts"
-                | "docker-compose.yml"
-                | "docker-compose.yaml"
-                | "dockerfile"
-                | "pytest.ini"
-        ) || lower.starts_with("jest.config.")
-            || lower.starts_with("vitest.config.")
-        {
-            let Ok(meta) = entry.metadata() else { continue };
-            if let Some(text) = read_limited(&entry.path(), meta.len()) {
-                files.insert(lower, text);
-            }
-        }
-    }
-    (files, has_readme)
+fn is_manifest(lower: &str) -> bool {
+    matches!(
+        lower,
+        "package.json"
+            | "cargo.toml"
+            | "pyproject.toml"
+            | "requirements.txt"
+            | "go.mod"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "docker-compose.yml"
+            | "docker-compose.yaml"
+            | "dockerfile"
+    )
 }
 
 // Entry positions, from the project root down to a source run. These keep
@@ -615,6 +646,9 @@ struct FileIndex {
     last_modified: Option<i64>,
     checksum: u64,
     has_tests: bool,
+    has_readme: bool,
+    root_files: HashMap<String, String>,
+    issues: StaticIssues,
     lang_counts: HashMap<&'static str, usize>,
     children: Vec<(Position, PathBuf)>,
     // Store file names relative to their parent once, not a full path per source file.
@@ -624,15 +658,18 @@ struct FileIndex {
 impl FileIndex {
     fn visit(&mut self, mut position: Position, dir: PathBuf, filter: &ScanFilter) {
         let Ok(entries) = fs::read_dir(&dir) else {
+            self.issues.files = true;
             return;
         };
         let skip = filter.in_dir(&dir);
         let mut signature = DefaultHasher::new();
         dir.as_os_str().hash(&mut signature);
         let mut names = Vec::new();
+        let is_root = position.is_empty();
         position.push(0);
-        for (i, entry) in entries.flatten().enumerate() {
-            let Ok(kind) = entry.file_type() else {
+        for (i, entry) in entries.enumerate() {
+            let Ok(entry) = entry else {
+                self.issues.files = true;
                 continue;
             };
             let name = entry.file_name();
@@ -640,6 +677,10 @@ impl FileIndex {
             if skip(&lower) {
                 continue;
             }
+            let Ok(kind) = entry.file_type() else {
+                self.issues.files = true;
+                continue;
+            };
             if kind.is_dir() {
                 if !is_noise_dir(&lower) {
                     self.has_tests |= TEST_DIRS.contains(&lower.as_str());
@@ -659,7 +700,10 @@ impl FileIndex {
             if !kind.is_file() {
                 continue;
             }
-            let Ok(meta) = entry.metadata() else { continue };
+            let Ok(meta) = entry.metadata() else {
+                self.issues.files = true;
+                continue;
+            };
             let time = meta
                 .modified()
                 .ok()
@@ -667,13 +711,28 @@ impl FileIndex {
             // Include each name and high-resolution mtime. A rename or an edit to a
             // file older than the newest one must invalidate the previous TODO list.
             (name.as_os_str(), meta.len(), time).hash(&mut signature);
+            if is_root {
+                self.has_readme |= lower.starts_with("readme");
+                if is_manifest(&lower) {
+                    // Include even manifests that are not TODO candidates (e.g. go.mod).
+                    let manifest = (meta.len() <= MAX_MANIFEST_BYTES)
+                        .then(|| read_limited(&entry.path(), MAX_MANIFEST_BYTES))
+                        .flatten()
+                        .filter(|bytes| !bytes.contains(&0));
+                    if let Some(bytes) = manifest {
+                        bytes.hash(&mut signature);
+                        self.root_files
+                            .insert(lower.clone(), String::from_utf8_lossy(&bytes).into_owned());
+                    } else {
+                        self.issues.manifest = true;
+                    }
+                }
+            }
             self.file_count += 1;
             self.total_bytes += meta.len();
             self.last_modified = self.last_modified.max(time.map(|t| t.as_secs() as i64));
 
-            self.has_tests |= lower.contains("test")
-                || lower.contains("spec")
-                || lower.starts_with("jest.config.");
+            self.has_tests = self.has_tests || is_test_marker(&name, &lower);
             if let Some(lang) = language_of(ext_of_lower(&lower)) {
                 *self.lang_counts.entry(lang).or_default() += 1;
             }
@@ -697,6 +756,8 @@ impl FileIndex {
         self.last_modified = self.last_modified.max(other.last_modified);
         self.checksum ^= other.checksum;
         self.has_tests |= other.has_tests;
+        self.issues.files |= other.issues.files;
+        self.issues.manifest |= other.issues.manifest;
         for (lang, count) in other.lang_counts {
             *self.lang_counts.entry(lang).or_default() += count;
         }
@@ -723,16 +784,22 @@ impl FileIndex {
         index
     }
 
-    fn read_todos(&mut self, root: &Path) -> Vec<TodoItem> {
+    fn read_sources(&mut self, root: &Path, verify: Option<&ProjectInfo>) -> (Vec<TodoItem>, u64) {
         let mut todos = Vec::new();
-        // Bounded batches preserve traversal order and stop reading as soon as
-        // the cap is reached. No source is opened on a cache hit.
+        let mut digest = DefaultHasher::new();
+        // Only hash files that can affect the first 300 TODOs. When validating
+        // a capped result, stop after the same batch as the original scan.
+        let verify_end = verify
+            .filter(|old| old.todo_count == MAX_TODOS)
+            .and_then(|old| old.todos.last())
+            .map(|todo| root.join(&todo.file));
         self.sources
             .sort_unstable_by(|a, b| a.position.cmp(&b.position));
         let mut files = self
             .sources
             .iter()
             .flat_map(|run| run.names.iter().map(|name| run.dir.join(name)));
+        let manifests = &self.root_files;
         while todos.len() < MAX_TODOS {
             let batch: Vec<_> = files.by_ref().take(64).collect();
             if batch.is_empty() {
@@ -741,65 +808,103 @@ impl FileIndex {
             let matches: Vec<_> = batch
                 .par_iter()
                 .map(|path| {
+                    // A manifest can also contain TODOs. Use its original read
+                    // so that both results refer to the same file version.
+                    let manifest = if path.parent() == Some(root) {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .and_then(|name| manifests.get(&name.to_ascii_lowercase()))
+                    } else {
+                        None
+                    };
+                    let source;
+                    let bytes = if let Some(text) = manifest {
+                        text.as_bytes()
+                    } else {
+                        source = read_limited(path, MAX_TODO_FILE_BYTES)?;
+                        &source
+                    };
+                    let mut hash = DefaultHasher::new();
+                    path.as_os_str().hash(&mut hash);
+                    bytes.hash(&mut hash);
                     let mut items = Vec::new();
-                    extract_todos(path, root, &mut items);
-                    items
+                    if verify.is_none() {
+                        extract_todos(bytes, path, root, &mut items);
+                    }
+                    Some((hash.finish(), items))
                 })
                 .collect();
-            todos.extend(matches.into_iter().flatten().take(MAX_TODOS - todos.len()));
+            for result in matches {
+                if let Some((hash, items)) = result {
+                    hash.hash(&mut digest);
+                    todos.extend(items.into_iter().take(MAX_TODOS - todos.len()));
+                } else {
+                    self.issues.files = true;
+                }
+            }
+            if verify_end.as_ref().is_some_and(|end| batch.contains(end)) {
+                break;
+            }
         }
-        todos
+        (todos, digest.finish())
     }
 }
 
-/// A single metadata pass is shared by full scans and cache validation.
-/// Git is always collected separately, so a commit alone need not re-read sources.
-pub(crate) fn inspect_static(
+/// Metadata and manifest changes go straight to extraction. Otherwise verify
+/// the actual source bytes before reusing the cached regex and manifest results.
+pub(super) fn inspect_static(
     project_path: &Path,
     filter: &ScanFilter,
     previous: Option<&ProjectInfo>,
-) -> (StaticScan, String, bool) {
+) -> (StaticScan, String, bool, StaticIssues) {
     let mut index = FileIndex::collect(project_path, filter);
     let github = project_path.join(".github");
     let workflow_dir = github.join("workflows");
     let workflows =
         !filter.excludes(&github) && !filter.excludes(&workflow_dir) && workflow_dir.is_dir();
-    let fingerprint = format!(
-        "v2|{}|{}|{:016x}|{}",
+    let prefix = format!(
+        "v3|{}|{}|{:016x}|{}|",
         index.file_count, index.total_bytes, index.checksum, workflows
     );
-    if let Some(old) = previous.filter(|old| old.fingerprint == fingerprint) {
-        return (
-            StaticScan {
-                todos: old.todos.clone(),
-                structure: old.structure.clone(),
-                last_modified: index.last_modified,
-                file_count: index.file_count,
-                total_bytes: index.total_bytes,
-            },
-            fingerprint,
-            true,
-        );
+    if let Some(old) = previous.filter(|old| {
+        old.fingerprint.starts_with(&prefix)
+            && index.issues.is_empty()
+            && old.error.is_none()
+            && old.structure.has_tests == index.has_tests
+            && old.structure.has_readme == index.has_readme
+            && old.structure.file_count == index.file_count
+            && old.todos.len() == old.todo_count
+            && old.todo_count <= MAX_TODOS
+    }) {
+        let (_, digest) = index.read_sources(project_path, Some(old));
+        if index.issues.is_empty() && old.fingerprint == format!("{prefix}{digest:016x}") {
+            return (
+                StaticScan {
+                    todos: old.todos.clone(),
+                    structure: old.structure.clone(),
+                    last_modified: index.last_modified,
+                    file_count: index.file_count,
+                    total_bytes: index.total_bytes,
+                },
+                old.fingerprint.clone(),
+                true,
+                StaticIssues::default(),
+            );
+        }
     }
-    let todos = index.read_todos(project_path);
+    let (todos, digest) = index.read_sources(project_path, None);
+    let fingerprint = format!("{prefix}{digest:016x}");
     let FileIndex {
         file_count,
         total_bytes,
         last_modified,
         lang_counts,
-        mut has_tests,
+        has_tests,
+        has_readme,
+        root_files,
+        mut issues,
         ..
     } = index;
-
-    // `read_root_files` detects README case-insensitively (e.g. "ReadMe.MD").
-    let (root_files, has_readme) = read_root_files(project_path, filter);
-    if root_files.contains_key("pytest.ini")
-        || root_files
-            .keys()
-            .any(|k| k.starts_with("jest.config.") || k.starts_with("vitest.config."))
-    {
-        has_tests = true;
-    }
 
     let mut lang_vec: Vec<(&str, usize)> = lang_counts.into_iter().collect();
     lang_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
@@ -810,6 +915,7 @@ pub(crate) fn inspect_static(
         .collect();
 
     let manifests = parse_manifests(&root_files);
+    issues.manifest |= manifests.invalid_npm;
     let tech_stack = detect_tech_stack(workflows, &root_files, &manifests);
     let dependencies: Vec<String> = manifests.deps.into_iter().take(MAX_DEPENDENCIES).collect();
 
@@ -830,6 +936,7 @@ pub(crate) fn inspect_static(
         },
         fingerprint,
         false,
+        issues,
     )
 }
 
@@ -1062,6 +1169,81 @@ mod tests {
         let dir = fixture();
         write_file(dir.path(), "ReadMe.MD", "# Hi\n", 1_600_000_000);
         assert!(scan_static(dir.path()).structure.has_readme);
+    }
+
+    #[test]
+    fn manifest_todos_and_dependencies_use_the_same_read() {
+        let dir = fixture();
+        let file = write_file(
+            dir.path(),
+            "Cargo.toml",
+            "# TODO old\n[dependencies]\nserde = '1'\n",
+            1_600_000_000,
+        );
+        let mut index = FileIndex::collect(dir.path(), &ScanFilter::default());
+        fs::write(file, "# TODO new\n").unwrap();
+        let (todos, _) = index.read_sources(dir.path(), None);
+        assert_eq!(todos[0].content, "# TODO old");
+        assert!(parse_manifests(&index.root_files).deps.contains("serde"));
+    }
+
+    #[test]
+    fn detects_test_directories_and_language_specific_names() {
+        for path in [
+            "src/__tests__/login.ts",
+            "Tests/integration.rs",
+            "test/login.js",
+            "spec/login.rb",
+            "src/login.test.ts",
+            "Login.SPEC.TSX",
+            "login.test.js",
+            "login.spec.jsx",
+            "login.test.mjs",
+            "tests.cjs",
+            "test_login.py",
+            "login_test.py",
+            "login_test.go",
+            "LoginTest.java",
+            "LoginTests.cs",
+            "LoginSpec.kt",
+            "login_test.cpp",
+            "src/tests.rs",
+            "src/login_tests.rs",
+            "src/login_test.rs",
+            "vitest.config.mts",
+            "pytest.ini",
+        ] {
+            let dir = fixture();
+            write_file(dir.path(), path, "", 1_600_000_000);
+            assert!(scan_static(dir.path()).structure.has_tests, "{path}");
+        }
+    }
+
+    #[test]
+    fn ignores_test_substrings_and_unrelated_extensions() {
+        let dir = fixture();
+        for path in [
+            "latest.json",
+            "contest.md",
+            "aspect.txt",
+            "prospect.yaml",
+            "src/latest.ts",
+            "src/contest.js",
+            "src/Contest.java",
+            "src/Latest.cs",
+            "src/Aspect.kt",
+            "src/inspector.py",
+            "src/special.rs",
+            "test_login.json",
+            "login.spec.md",
+            "login_test.go.bak",
+            "vitest.config.txt",
+            "tests-old/app.ts",
+            "node_modules/lib/tests/login.test.js",
+        ] {
+            write_file(dir.path(), path, "", 1_600_000_000);
+        }
+        assert!(!scan_static(dir.path()).structure.has_tests);
     }
 
     #[test]

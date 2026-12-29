@@ -3,6 +3,7 @@ import type { UnlistenFn } from '@tauri-apps/api/event';
 import {
   errorMessage,
   getDashboard,
+  INTERVAL_WARNING,
   onScanProgress,
   openTodo,
   pickProjectFolder,
@@ -12,6 +13,7 @@ import {
   updateAiConfig,
   updateConfig,
   updateRules,
+  validRefreshInterval,
   type AiConfig,
   type AppConfig,
   type DashboardData,
@@ -80,6 +82,7 @@ export default function App() {
   const projectsVersionRef = useRef(0);
   const rescanRef = useRef(false);
   const savedVersionRef = useRef(0);
+  const notesVersionRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback(
@@ -100,12 +103,20 @@ export default function App() {
     setError(null);
     try {
       const version = savedVersionRef.current;
+      const notesVersion = notesVersionRef.current;
       const next = await scanProjects(full);
       if (rescanRef.current) return;
+      const settingsChanged = savedVersionRef.current !== version;
+      const notesChanged = notesVersionRef.current !== notesVersion;
       setData((prev) => {
-        // 扫描期间若保存了配置/规则/备注，勿用扫描启动时读取的旧配置覆盖
-        if (prev && savedVersionRef.current !== version) {
-          return { ...next, config: prev.config, rules: prev.rules };
+        // Keep edits committed while the scan was in flight.
+        if (prev && settingsChanged) {
+          const warnings = next.warnings.filter((warning) => warning !== INTERVAL_WARNING);
+          if (prev.warnings.includes(INTERVAL_WARNING)) warnings.push(INTERVAL_WARNING);
+          return { ...next, config: prev.config, rules: prev.rules, warnings };
+        }
+        if (prev && notesChanged) {
+          return { ...next, config: { ...next.config, notes: prev.config.notes } };
         }
         return next;
       });
@@ -180,12 +191,12 @@ export default function App() {
 
   // 按配置间隔执行定时增量刷新
   useEffect(() => {
-    if (!autoRefresh || !hasRoots || intervalSec <= 0) return;
+    if (!autoRefresh || !hasRoots || !validRefreshInterval(intervalSec) || intervalSec === 0) return;
     const timer = window.setInterval(
       () => {
         void runScan(false);
       },
-      Math.max(10, intervalSec) * 1000,
+      intervalSec * 1000,
     );
     return () => window.clearInterval(timer);
   }, [autoRefresh, hasRoots, intervalSec, runScan]);
@@ -224,10 +235,26 @@ export default function App() {
 
   const handleSaveConfig = useCallback(
     async (config: AppConfig, notice: string, rescan = true) => {
-      const saved = await updateConfig(config);
+      const notesVersion = notesVersionRef.current;
+      const version = savedVersionRef.current;
+      const saved = await updateConfig(config, data?.config);
+      const notesChanged = notesVersionRef.current !== notesVersion;
+      const settingsChanged = savedVersionRef.current !== version;
       savedVersionRef.current += 1;
       if (saved.refresh_interval_sec !== intervalSec) setAutoRefresh(true);
-      setData((prev) => (prev ? { ...prev, config: saved, rules: saved.rules } : prev));
+      setData((prev) => {
+        if (!prev) return prev;
+        const next = {
+          ...saved,
+          notes: notesChanged ? prev.config.notes : saved.notes,
+          rules: settingsChanged ? prev.rules : saved.rules,
+          ai: settingsChanged ? prev.config.ai : saved.ai,
+        };
+        return {
+          ...prev, config: next, rules: next.rules,
+          warnings: prev.warnings.filter((warning) => warning !== INTERVAL_WARNING),
+        };
+      });
       showToast(notice);
       if (rescan) {
         refreshAfterSave();
@@ -238,7 +265,7 @@ export default function App() {
         await reassessProjects();
       }
     },
-    [intervalSec, reassessProjects, refreshAfterSave, showToast],
+    [data?.config, intervalSec, reassessProjects, refreshAfterSave, showToast],
   );
 
   const handleSaveRules = useCallback(
@@ -263,7 +290,7 @@ export default function App() {
 
   const handleSaveNote = useCallback(async (projectId: string, content: string) => {
     await saveNote(projectId, content);
-    savedVersionRef.current += 1;
+    notesVersionRef.current += 1;
     setData((prev) => {
       if (!prev) return prev;
       const notes = { ...prev.config.notes };

@@ -1,13 +1,13 @@
 use crate::core::discovery::{canonical_path, discover_filtered, ScanFilter};
-use crate::core::git::collect_git;
+use crate::core::git::collect_git_with_diagnostic;
 use crate::core::model::{AppConfig, DiscoveredProject, ProjectInfo, ScanProgress, ScanResult};
 use crate::core::paths::{
-    ensure_cache_dir, normalize_path, scan_cache_path, stable_id, system_drive_warning,
+    ensure_cache_dir, log_event, normalize_path, scan_cache_path, stable_id, system_drive_warning,
     write_atomic,
 };
 use crate::core::static_info::inspect_static;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -54,12 +54,16 @@ where
     });
     let mut filter = ScanFilter::new(&config.ignore);
     filter.exclude_cache(&cache_dir);
+    let prior_warnings = warnings.len();
     for root in &config.roots {
         if !Path::new(root).is_dir() {
             warnings.push(format!("无法访问项目根目录，已跳过：{root}"));
         }
     }
-    let discovered = discover_filtered(&config.roots, &filter);
+    let discovered = discover_filtered(&config.roots, &filter, &mut warnings);
+    if warnings.len() > prior_warnings {
+        log_event("scan_discovery_incomplete");
+    }
     on_progress(ScanProgress {
         phase: "collect".into(),
         current: 0,
@@ -126,16 +130,25 @@ fn scan_discovered_with_progress<F>(
 where
     F: Fn(ScanProgress) + Sync + ?Sized,
 {
-    let now = chrono::Utc::now().timestamp();
+    let now = time::UtcDateTime::now().unix_timestamp();
     let total = discovered.len();
     // Cap collect-phase IPC emissions to ~1 per 40ms on large roots; always
     // emit the first and the final (current == total) progress event.
     const PROGRESS_INTERVAL: Duration = Duration::from_millis(40);
     let progress = Mutex::new((0usize, None::<Instant>));
+    // Log each category once per scan, even if every repository has the
+    // same issue (for example, when Git is unavailable).
+    let issues = Mutex::new(BTreeSet::new());
     let mut projects: Vec<ProjectInfo> = discovered
         .par_iter()
         .map(|d| {
-            let info = build_project(d, cache, filter, now);
+            let (info, diagnostics) = collect_project(d, cache, filter, now);
+            if !diagnostics.is_empty() {
+                issues
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(diagnostics);
+            }
             if let Some(cb) = on_progress {
                 // Serialize the counter and notification, so a delayed worker cannot
                 // report a smaller count after the final event has been delivered.
@@ -156,16 +169,19 @@ where
             info
         })
         .collect();
+    for issue in issues.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        log_event(issue);
+    }
     projects.sort_by(|a, b| a.path.cmp(&b.path));
     projects
 }
 
-fn build_project(
+fn collect_project(
     discovered: &DiscoveredProject,
     cache: &CacheMap,
     filter: &ScanFilter,
     now: i64,
-) -> ProjectInfo {
+) -> (ProjectInfo, Vec<&'static str>) {
     let path = normalize_path(&discovered.path);
     let id = stable_id(&path);
     let name = discovered
@@ -173,22 +189,46 @@ fn build_project(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| path.clone());
-    let (git, (static_data, fingerprint, cached)) = rayon::join(
+    let ((git, git_issue), (static_data, fingerprint, cached, static_issues)) = rayon::join(
         || {
-            if discovered.markers.iter().any(|marker| marker == ".git")
-                || (!filter.excludes(&discovered.path.join(".git"))
-                    && discovered.path.join(".git").exists())
+            let marker_path = discovered.path.join(".git");
+            if !filter.excludes(&marker_path)
+                && (discovered.markers.iter().any(|marker| marker == ".git")
+                    || std::fs::symlink_metadata(marker_path)
+                        .is_ok_and(|m| m.is_file() || m.is_dir()))
             {
-                collect_git(&discovered.path)
+                collect_git_with_diagnostic(&discovered.path)
             } else {
                 Default::default()
             }
         },
-        || inspect_static(&discovered.path, filter, cache.get(&id)),
+        || {
+            inspect_static(
+                &discovered.path,
+                filter,
+                cache
+                    .get(&id)
+                    .filter(|old| old.path == path && old.id == id),
+            )
+        },
     );
 
+    let mut diagnostics = Vec::new();
+    let mut messages = Vec::new();
+    if let Some(reason) = git_issue {
+        diagnostics.push("scan_git_incomplete");
+        messages.push(reason);
+    }
+    if static_issues.manifest {
+        diagnostics.push("scan_manifest_incomplete");
+        messages.push("部分项目清单无法读取、格式异常或超过 1 MiB");
+    }
+    if static_issues.files {
+        diagnostics.push("scan_files_incomplete");
+        messages.push("部分文件或目录读取失败");
+    }
     let todo_count = static_data.todos.len();
-    ProjectInfo {
+    let project = ProjectInfo {
         id,
         name,
         path,
@@ -201,15 +241,24 @@ fn build_project(
         fingerprint,
         cached,
         scanned_at: now,
-        error: None,
-    }
+        error: (!messages.is_empty()).then(|| messages.join("；")),
+    };
+    (project, diagnostics)
 }
 
 fn load_cache() -> CacheMap {
     let path = scan_cache_path();
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str::<CacheMap>(&text).unwrap_or_default(),
-        Err(_) => CacheMap::new(),
+        Ok(text) => serde_json::from_str::<CacheMap>(&text).unwrap_or_else(|_| {
+            log_event("scan_cache_invalid");
+            CacheMap::new()
+        }),
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                log_event("scan_cache_read_failed");
+            }
+            CacheMap::new()
+        }
     }
 }
 
@@ -218,7 +267,10 @@ fn unchanged(projects: &[ProjectInfo], previous: &CacheMap) -> bool {
         && projects.iter().all(|p| {
             p.cached
                 && previous.get(&p.id).is_some_and(|old| {
-                    p.git == old.git && p.markers == old.markers && p.path == old.path
+                    p.git == old.git
+                        && p.markers == old.markers
+                        && p.path == old.path
+                        && p.error == old.error
                 })
         })
 }
@@ -238,6 +290,7 @@ fn save_cache(
         .map_err(std::io::Error::other)
         .and_then(|bytes| write_atomic(&dir.join("scan_cache.json"), &bytes));
     if let Err(err) = written {
+        log_event("scan_cache_write_failed");
         warnings.push(format!("扫描结果已生成，但无法保存增量缓存：{err}"));
     }
 }
@@ -249,6 +302,15 @@ mod tests {
     use crate::core::model::IgnoreConfig;
     use std::fs;
     use std::time::UNIX_EPOCH;
+
+    fn build_project(
+        discovered: &DiscoveredProject,
+        cache: &CacheMap,
+        filter: &ScanFilter,
+        now: i64,
+    ) -> ProjectInfo {
+        collect_project(discovered, cache, filter, now).0
+    }
 
     #[test]
     fn cache_writes_report_failure_and_leave_the_target_intact() {
@@ -317,6 +379,149 @@ mod tests {
         let previous = CacheMap::from([(second.id.clone(), second)]);
         fs::write(root.join("tests/a.ts"), "// TODO skipped after edit").unwrap();
         assert!(build_project(&discovered[0], &previous, &filter, 3).cached);
+    }
+
+    #[test]
+    fn refresh_corrects_cached_test_detection_without_file_changes() {
+        use crate::core::model::{ProjectStatus, RuleConfig};
+        use crate::core::rules::assess;
+
+        let tmp = tempfile::tempdir_in(ensure_cache_dir().unwrap()).unwrap();
+        fs::write(tmp.path().join("README.md"), "demo").unwrap();
+        fs::write(tmp.path().join("latest.json"), "{}").unwrap();
+        let roots = [normalize_path(tmp.path())];
+        let discovered = discover_projects(&roots, &IgnoreConfig::default());
+        let scan =
+            |cache: &CacheMap| build_project(&discovered[0], cache, &ScanFilter::default(), 1);
+        let mut old = scan(&CacheMap::new());
+        old.structure.has_tests = true;
+        let corrected = scan(&CacheMap::from([(old.id.clone(), old)]));
+        assert!(!corrected.cached);
+        assert!(!corrected.structure.has_tests);
+        let rules = RuleConfig::default();
+        let assessment = assess(&corrected, &rules, 3);
+        assert_eq!(assessment.status, ProjectStatus::Attention);
+        assert!(assessment.reasons.iter().any(|s| s == "缺少测试"));
+        let without_check = RuleConfig {
+            check_tests: false,
+            ..rules
+        };
+        assert_eq!(
+            assess(&corrected, &without_check, 3).status,
+            ProjectStatus::Active
+        );
+        assert!(scan(&CacheMap::from([(corrected.id.clone(), corrected)])).cached);
+    }
+
+    #[test]
+    fn incomplete_projects_report_safe_diagnostics_and_retry() {
+        let tmp = tempfile::tempdir_in(ensure_cache_dir().unwrap()).unwrap();
+        let path = tmp.path();
+        let manifest = path.join("package.json");
+        fs::write(&manifest, "{invalid").unwrap();
+        let discovered = discover_projects(&[normalize_path(path)], &IgnoreConfig::default());
+        let scan =
+            |cache: &CacheMap| build_project(&discovered[0], cache, &ScanFilter::default(), 1);
+        let invalid = scan(&CacheMap::new());
+        assert!(invalid.error.as_deref().unwrap().contains("清单"));
+        let cache = CacheMap::from([(invalid.id.clone(), invalid)]);
+        assert!(!scan(&cache).cached);
+        fs::write(&manifest, vec![b' '; 1024 * 1024 + 1]).unwrap();
+        fs::write(path.join(".git"), "invalid git link").unwrap();
+        let with_git = discover_projects(&[normalize_path(path)], &IgnoreConfig::default());
+        let (partial, diagnostics) =
+            collect_project(&with_git[0], &cache, &ScanFilter::default(), 1);
+        let issue = partial.error.as_deref().unwrap();
+        assert!(issue.contains("清单") && issue.contains("Git"));
+        assert!(!issue.contains(&partial.path));
+        assert_eq!(
+            diagnostics,
+            ["scan_git_incomplete", "scan_manifest_incomplete"]
+        );
+        fs::write(&manifest, "{}").unwrap();
+        let skip_git = ScanFilter::new(&IgnoreConfig {
+            names: vec![".git".into()],
+            paths: vec![],
+        });
+        let recovered = build_project(&with_git[0], &cache, &skip_git, 2);
+        assert!(recovered.error.is_none());
+        let missing = DiscoveredProject {
+            path: path.join("gone"),
+            markers: vec![],
+        };
+        let inaccessible = build_project(&missing, &cache, &skip_git, 2);
+        assert!(inaccessible.error.as_deref().unwrap().contains("目录"));
+    }
+
+    #[test]
+    fn preserved_size_and_time_still_invalidate_todos_and_manifests() {
+        let tmp = tempfile::tempdir_in(ensure_cache_dir().unwrap()).unwrap();
+        let path = tmp.path();
+        let write = |name: &str, content: &str| {
+            let target = path.join(name);
+            fs::write(&target, content).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(target)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+                .unwrap();
+        };
+        write("go.mod", "require foo v1.0.0");
+        write("main.go", "// TODO one");
+        let discovered = discover_projects(&[normalize_path(path)], &IgnoreConfig::default());
+        let scan =
+            |cache: &CacheMap| build_project(&discovered[0], cache, &ScanFilter::default(), 1);
+        let first = scan(&CacheMap::new());
+        let cache = CacheMap::from([(first.id.clone(), first)]);
+        assert!(scan(&cache).cached);
+        write("main.go", "// TODO two");
+        let second = scan(&cache);
+        assert!(!second.cached);
+        assert_ne!(second.fingerprint, cache[&second.id].fingerprint);
+        assert_eq!(second.todos[0].content, "// TODO two");
+        let cache = CacheMap::from([(second.id.clone(), second)]);
+        assert!(scan(&cache).cached);
+        write("go.mod", "require bar v1.0.0");
+        let third = scan(&cache);
+        assert!(!third.cached);
+        assert_eq!(third.structure.dependencies, ["bar"]);
+        let mut damaged = third.clone();
+        damaged.todos.clear();
+        let restored = scan(&CacheMap::from([(damaged.id.clone(), damaged)]));
+        assert!(!restored.cached);
+        assert_eq!(restored.todos, third.todos);
+    }
+
+    #[test]
+    fn capped_todos_validate_only_the_relevant_source_batches() {
+        let tmp = tempfile::tempdir_in(ensure_cache_dir().unwrap()).unwrap();
+        let path = tmp.path();
+        fs::write(path.join("README.md"), "demo").unwrap();
+        for i in 0..135 {
+            fs::write(path.join(format!("file{i}.rs")), "// TODO item\n".repeat(5)).unwrap();
+        }
+        let discovered = discover_projects(&[normalize_path(path)], &IgnoreConfig::default());
+        let scan =
+            |cache: &CacheMap| build_project(&discovered[0], cache, &ScanFilter::default(), 1);
+        let first = scan(&CacheMap::new());
+        assert_eq!(first.todo_count, 300);
+        let early = path.join(&first.todos[0].file);
+        let cache = CacheMap::from([(first.id.clone(), first)]);
+        assert!(scan(&cache).cached);
+        let modified = fs::metadata(&early).unwrap().modified().unwrap();
+        fs::write(&early, "// done item\n".repeat(5)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(early)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let second = scan(&cache);
+        assert!(!second.cached);
+        assert_eq!(second.todo_count, 300);
+        assert_ne!(second.todos[0].file, cache[&second.id].todos[0].file);
+        assert!(scan(&CacheMap::from([(second.id.clone(), second)])).cached);
     }
 
     #[test]

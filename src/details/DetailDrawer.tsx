@@ -197,17 +197,15 @@ export function DetailDrawer({
   const closeButton = useRef<HTMLButtonElement>(null);
 
   const [showPath, setShowPath] = useState(false);
-  const [draft, setDraft] = useState(note);
+  // The parent keys drawers by project. Follow refreshed notes until the user
+  // starts editing, then leave their draft alone until the save succeeds.
+  const [noteDraft, setNoteDraft] = useState<string | null>(null);
+  const draft = noteDraft ?? note;
   const [savingNote, setSavingNote] = useState(false);
   const [commits, setCommits] = useState<CommitItem[]>([]);
   const [commitsStatus, setCommitsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [commitsError, setCommitsError] = useState<string | null>(null);
   const [commitReload, setCommitReload] = useState(0);
-
-  // 切换项目或保存结果同步时刷新草稿
-  useEffect(() => {
-    setDraft(note);
-  }, [projectId, note]);
 
   // 切换项目/关闭抽屉时取消过期请求并清空残留状态，避免提交记录竞态
   useEffect(() => {
@@ -263,6 +261,7 @@ export function DetailDrawer({
     setSavingNote(true);
     try {
       await onSaveNote(project.id, draft);
+      setNoteDraft(null);
       onToast('备注已保存', 'success');
     } catch (err) {
       onToast(errorMessage(err, '备注未保存，请重试'), 'error');
@@ -487,7 +486,7 @@ export function DetailDrawer({
               value={draft}
               disabled={savingNote}
               placeholder="记录项目进度、下一步计划或注意事项…"
-              onChange={(event) => setDraft(event.target.value)}
+              onChange={(event) => setNoteDraft(event.target.value === note ? null : event.target.value)}
               onKeyDown={(event) => {
                 if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) {
                   event.preventDefault();

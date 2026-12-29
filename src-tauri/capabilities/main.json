@@ -1,0 +1,27 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "Local Pulseboard dashboard and scan progress subscription",
+  "windows": ["main"],
+  "local": true,
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-get-dashboard",
+    "allow-scan-projects-cmd",
+    "allow-update-config",
+    "allow-update-rules",
+    "allow-reveal-in-explorer",
+    "allow-get-recent-commits",
+    "allow-get-project-todos",
+    "allow-pick-project-folder",
+    "allow-save-note",
+    "allow-open-todo",
+    "allow-get-ai-status",
+    "allow-start-ai-model",
+    "allow-stop-ai-model",
+    "allow-update-ai-config",
+    "allow-ai-analyze-project",
+    "allow-cancel-ai-analysis"
+  ]
+}

@@ -9,7 +9,11 @@ const { setTimeout: wait } = require('node:timers/promises');
 const { chromium } = require('playwright-core');
 
 const target = path.resolve(__dirname, '../src-tauri/target');
-const exe = path.resolve(process.argv[2] || path.join(target, 'release/pulseboard.exe'));
+// pnpm versions differ in whether the separator after `run test:e2e` is
+// forwarded. Accept both forms so the documented command cannot try to spawn
+// a literal `--` path.
+const exeArg = process.argv[2] === '--' ? process.argv[3] : process.argv[2];
+const exe = path.resolve(exeArg || path.join(target, 'release/pulseboard.exe'));
 const base = fs.mkdtempSync(path.join(target, 'drawer-smoke-'));
 const cache = path.join(base, 'cache');
 const root = path.join(base, 'projects');
@@ -89,7 +93,9 @@ async function run() {
       ...process.env,
       PULSEBOARD_CACHE: cache,
       PULSEBOARD_EDITOR: '"' + process.execPath + '" "' + editor + '" "' + location + '"',
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=0',
+      // WebView2 Runtime 154+ drops --remote-debugging-port supplied via the
+      // standard environment variable; the e2e feature forwards it explicitly.
+      PULSEBOARD_WEBVIEW_ARGS: '--remote-debugging-port=0 --remote-allow-origins=*',
     },
   });
   let browser, page;
@@ -109,7 +115,9 @@ async function run() {
     const click = (name) => button(name).click();
     const shown = (text) => page.getByText(text, { exact: true }).waitFor();
     const snapshot = (name) => page.screenshot({ path: path.join(output, name + '.png'), animations: 'disabled' });
-    const readConfig = () => JSON.parse(fs.readFileSync(path.join(cache, 'config.json'), 'utf8'));
+    const configPath = path.join(cache, 'config.json');
+    const readConfig = () => JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const dashboard = () => page.evaluate(() => window.__TAURI_INTERNALS__.invoke('get_dashboard'));
     const saveAi = async () => {
       await click('保存配置');
       // The save button changes its name while the write is still in progress.
@@ -117,7 +125,8 @@ async function run() {
       await shown('本地 AI 配置已保存');
     };
     const checkWidth = async () => {
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+      const [content, viewport] = await page.evaluate(() => [document.documentElement.scrollWidth, window.innerWidth]);
+      assert.ok(content <= viewport, `Content width ${content}px exceeds ${viewport}px viewport`);
     };
     const rows = page.locator('.drawer-todo-row');
     const summary = page.locator('.ai-insight__summary');
@@ -147,8 +156,24 @@ async function run() {
     await click('收起路径');
     await checkPresentation();
     console.log('PASS overview, search by full path, list and drawer presentation');
+    const initial = await dashboard();
+    const harborId = initial.projects.find(({ project }) => project.name === 'Harbor').project.id;
+    const note = page.getByLabel('我的备注', { exact: true });
+    const savedNote = '核对交付清单';
+    // Simulate a stale JSON mirror after migration. Saving should modify SQLite alone.
+    const legacyNotes = { [harborId]: '过期的旧备注' };
+    const external = JSON.stringify({ ...readConfig(), notes: legacyNotes });
+    fs.writeFileSync(configPath, external);
+    await note.fill(savedNote);
+    await note.press('Control+Enter');
+    await shown('备注已保存');
+    assert.equal(fs.readFileSync(configPath, 'utf8'), external);
+    assert.equal((await dashboard()).config.notes[harborId], savedNote);
     await click('AI 洞察');
     await shown('建议先处理');
+    assert.ok(requests[0].messages.at(-1).content.includes(savedNote));
+    assert.ok(!requests[0].messages.at(-1).content.includes(legacyNotes[harborId]));
+    console.log('PASS saved note available to dashboard and local AI, JSON mirror untouched');
     assert.equal(requests[0].stream, true);
     assert.equal(streams[0].writableEnded, false);
     await snapshot('stream');
@@ -209,6 +234,7 @@ async function run() {
     await until(() => previous.destroyed, 'drawer close disconnect');
     await click('查看项目 Meadow 详情');
     await shown('未发现 TODO / FIXME / HACK 标记');
+    assert.equal(await note.inputValue(), '');
     assert.equal(await summary.count(), 0);
     assert.equal(await search.count(), 0);
     mode = 'legacy';
@@ -267,6 +293,15 @@ async function run() {
     await seconds.fill('9');
     await click('保存间隔');
     await page.getByRole('alert').filter({ hasText: '86400' }).waitFor();
+    // Exercise native validation independently of the form's range checks.
+    const active = (await dashboard()).config;
+    const beforeInvalid = fs.readFileSync(configPath, 'utf8');
+    for (const seconds of [9, 86401]) {
+      const error = await page.evaluate((config) => window.__TAURI_INTERNALS__
+        .invoke('update_config', { config }).then(() => '', String), { ...active, refresh_interval_sec: seconds });
+      assert.match(error, /^刷新间隔/);
+    }
+    assert.equal(fs.readFileSync(configPath, 'utf8'), beforeInvalid);
     await click('5 分钟');
     await checkWidth();
     await snapshot('roots-expanded');
@@ -307,6 +342,15 @@ async function run() {
     await click('总览');
     await page.locator('.auto-refresh--on').waitFor();
     await button('刷新').waitFor();
+    for (const width of [600, 440]) {
+      await page.setViewportSize({ width, height: width === 600 ? 480 : 500 });
+      await checkWidth();
+      await snapshot('overview-' + width);
+      await page.getByTitle('列表视图').click();
+      await checkWidth();
+      await page.getByTitle('卡片视图').click();
+    }
+    console.log('PASS compact card and list layouts at 600x480 and 440x500');
     await page.setViewportSize({ width: 1366, height: 768 });
     await page.getByTitle('列表视图').click();
     assert.equal(await page.locator('.project-table th').filter({ hasText: '提示' }).count(), 0);
@@ -318,6 +362,8 @@ async function run() {
     assert.doesNotMatch(await drawer.innerText(), /AI 洞察|设置本地 AI|未启用检查|缺少测试|依赖清单|最近提交/);
     assert.equal(await drawer.locator('.check-chip').count(), 0);
     assert.equal(await button('保存备注').isDisabled(), true);
+    assert.equal(await note.inputValue(), savedNote);
+    assert.deepEqual(readConfig().notes, legacyNotes);
     await snapshot('drawer-off');
     await page.keyboard.press('Escape');
     assert.equal(healthChecks, checksWhenOff);
@@ -335,6 +381,12 @@ async function run() {
     const prompt = requests.at(-1).messages.at(-1).content;
     assert.match(prompt, /当前状态：活跃中/);
     assert.doesNotMatch(prompt, /缺少测试|已达到提醒数量/);
+    assert.ok(prompt.includes(savedNote));
+    await note.fill('');
+    await click('保存备注');
+    await shown('备注已保存');
+    assert.equal((await dashboard()).config.notes[harborId], undefined);
+    assert.deepEqual(readConfig().notes, legacyNotes);
     await page.keyboard.press('Escape');
     assert.deepEqual(errors, []);
     console.log('PASS disabled checks, no AI probes when off, re-enable without losing settings');
@@ -346,6 +398,8 @@ async function run() {
     await button('刷新').waitFor();
     await click('查看项目 Harbor 详情');
     await shown('63 处标记');
+    assert.equal(await note.inputValue(), '');
+    console.log('PASS settings preserve notes and refresh does not restore deleted notes from JSON');
     await page.keyboard.press('Escape');
     await click('规则设置');
     await page.locator('#todo-warning').waitFor();
@@ -392,6 +446,14 @@ async function run() {
     fs.writeFileSync(path.join(cache, 'config.json'), JSON.stringify({
       ...oldConfig, refresh_interval_sec: 60, ai: { ...oldConfig.ai, enabled: false },
     }));
+    await click('根目录与忽略');
+    await click('5 分钟');
+    await click('保存间隔');
+    await page.getByRole('alert').filter({ hasText: '配置已变化' }).waitFor();
+    assert.equal(readConfig().refresh_interval_sec, 60);
+    assert.equal(readConfig().ai.enabled, false);
+    await seconds.fill('0');
+    await click('总览');
     await click('刷新');
     await button('刷新').waitFor();
     await click('根目录与忽略');
@@ -401,7 +463,7 @@ async function run() {
     assert.equal(await aiSwitch.getAttribute('aria-checked'), 'false');
     assert.equal(await button('刷新状态').count(), 0);
     await click('总览');
-    console.log('PASS reverted settings follow changes from disk');
+    console.log('PASS stale settings rejected and reverted drafts follow changes from disk');
 
     const oldModels = path.join(base, 'old-models');
     const newModels = path.join(base, 'new-models');
@@ -447,6 +509,22 @@ async function run() {
     assert.equal(readConfig().ai.model, null);
     assert.deepEqual(errors, []);
     console.log('PASS relative model, automatic selection and model directory change');
+
+    fs.writeFileSync(configPath, JSON.stringify({ ...readConfig(), refresh_interval_sec: 86401 }));
+    await click('总览');
+    await click('刷新');
+    await button('刷新').waitFor();
+    await click('根目录与忽略');
+    const warning = page.locator('.settings-warning').filter({ hasText: '刷新间隔超出范围' });
+    await warning.waitFor();
+    assert.equal(await seconds.inputValue(), '86400');
+    assert.equal(readConfig().refresh_interval_sec, 86401);
+    await click('保存间隔');
+    await shown('刷新间隔已保存');
+    await warning.waitFor({ state: 'hidden' });
+    assert.equal(readConfig().refresh_interval_sec, 86400);
+    assert.deepEqual(errors, []);
+    console.log('PASS out-of-range IPC updates rejected, invalid disk interval corrected only on save');
   } catch (error) {
     console.error('Desktop process', app.exitCode, app.signalCode);
     if (page && !page.isClosed()) {

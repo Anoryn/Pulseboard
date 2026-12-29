@@ -11,13 +11,6 @@
     "features": ["gui"]
   },
   "app": {
-    "appDirectoriesOverride": {
-      "config": "./cache",
-      "data": "./cache",
-      "localData": "./cache/webview",
-      "cache": "./cache/webcache",
-      "log": "./cache/logs"
-    },
     "windows": [
       {
         "label": "main",
@@ -30,7 +23,9 @@
       }
     ],
     "security": {
-      "csp": null
+      "capabilities": ["main"],
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420; img-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'none'"
     }
   },
   "bundle": {

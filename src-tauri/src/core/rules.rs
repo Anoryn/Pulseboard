@@ -1,8 +1,8 @@
 use crate::core::model::{
     DashboardProject, ProjectAssessment, ProjectInfo, ProjectStatus, RuleConfig,
 };
-use crate::core::paths::{ensure_cache_dir, rules_path, write_atomic};
-use serde::{Deserialize, Serialize};
+use crate::core::paths::{decode_settings, ensure_cache_dir, rules_path, write_atomic};
+use serde::Serialize;
 
 /// Clamp user-editable thresholds to sane ranges and keep
 /// `stale_days >= attention_stale_days`.
@@ -16,41 +16,6 @@ fn normalize(rules: &RuleConfig) -> RuleConfig {
         todo_threshold,
         check_readme: rules.check_readme,
         check_tests: rules.check_tests,
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(default)]
-struct RulesFileIn {
-    stale_days: u64,
-    attention_stale_days: u64,
-    todo_threshold: usize,
-    check_readme: bool,
-    check_tests: bool,
-}
-
-impl Default for RulesFileIn {
-    fn default() -> Self {
-        let d = RuleConfig::default();
-        Self {
-            stale_days: d.stale_days,
-            attention_stale_days: d.attention_stale_days,
-            todo_threshold: d.todo_threshold,
-            check_readme: d.check_readme,
-            check_tests: d.check_tests,
-        }
-    }
-}
-
-impl From<RulesFileIn> for RuleConfig {
-    fn from(raw: RulesFileIn) -> Self {
-        normalize(&Self {
-            stale_days: raw.stale_days,
-            attention_stale_days: raw.attention_stale_days,
-            todo_threshold: raw.todo_threshold,
-            check_readme: raw.check_readme,
-            check_tests: raw.check_tests,
-        })
     }
 }
 
@@ -90,18 +55,24 @@ pub fn load_rules() -> RuleConfig {
 
 /// Load thresholds from an explicit path (used by portable config and tests).
 pub fn load_rules_from(path: &std::path::Path) -> RuleConfig {
-    match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str::<RulesFileIn>(&text)
-            .map(RuleConfig::from)
-            .unwrap_or_default(),
-        Err(_) => RuleConfig::default(),
-    }
+    read_rules_from(path).unwrap_or_default()
+}
+
+/// Mutating commands must distinguish first run from an unreadable rules file.
+pub fn read_rules_from(path: &std::path::Path) -> std::io::Result<RuleConfig> {
+    let bytes = match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RuleConfig::default()),
+        result => result?,
+    };
+    Ok(normalize(&decode_settings(&bytes)?))
 }
 
 /// Write normalized thresholds as pretty JSON with Chinese `_说明` metadata.
 pub fn save_rules(rules: &RuleConfig) -> std::io::Result<()> {
     ensure_cache_dir()?;
-    save_rules_to(&rules_path(), rules)
+    let path = rules_path();
+    read_rules_from(&path)?;
+    save_rules_to(&path, rules)
 }
 
 /// Write normalized thresholds to an explicit path.
@@ -310,8 +281,7 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::{Builder, TempDir};
 
-    /// Create an isolated `rules.json` path under `E:\Anoryn\Pulseboard\cache`
-    /// without mutating process-wide environment variables.
+    /// Use a separate directory for each test without changing process-wide settings.
     struct TempRulesFile {
         _dir: TempDir,
         path: PathBuf,
@@ -485,8 +455,11 @@ mod tests {
         assert_eq!(load_rules_from(path).attention_stale_days, 14);
 
         // Invalid JSON -> default, and clamping on read / write.
-        fs::write(path, "{not json").unwrap();
-        assert!(same_rules(&load_rules_from(path), &RuleConfig::default()));
+        for invalid in ["{not json", "[]", "null"] {
+            fs::write(path, invalid).unwrap();
+            assert!(read_rules_from(path).is_err());
+            assert!(same_rules(&load_rules_from(path), &RuleConfig::default()));
+        }
         let extreme = RuleConfig {
             stale_days: 99999,
             attention_stale_days: 99999,

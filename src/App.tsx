@@ -20,21 +20,21 @@ import {
   type ScanProgress,
 } from './lib/api';
 import { IconAlert, IconCheck, IconRefresh, PulseMark } from './lib/icons';
-import { Dashboard } from './components/Dashboard';
 import { Sidebar, type NavKey } from './components/Sidebar';
 import { WarningBanner } from './components/WarningBanner';
+import { Dashboard } from './dashboard/Dashboard';
 
-const Settings = lazy(() =>
-  import('./components/Settings').then((mod) => ({ default: mod.Settings })),
+const RootSettings = lazy(() =>
+  import('./settings/RootSettings').then((mod) => ({ default: mod.RootSettings })),
 );
 const RulesSettings = lazy(() =>
-  import('./components/RulesSettings').then((mod) => ({ default: mod.RulesSettings })),
+  import('./settings/RulesSettings').then((mod) => ({ default: mod.RulesSettings })),
 );
 const AiSettings = lazy(() =>
-  import('./components/AiSettings').then((mod) => ({ default: mod.AiSettings })),
+  import('./settings/AiSettings').then((mod) => ({ default: mod.AiSettings })),
 );
 const DetailDrawer = lazy(() =>
-  import('./components/DetailDrawer').then((mod) => ({ default: memo(mod.DetailDrawer) })),
+  import('./details/DetailDrawer').then((mod) => ({ default: memo(mod.DetailDrawer) })),
 );
 
 const MemoDashboard = memo(Dashboard);
@@ -414,7 +414,7 @@ export default function App() {
             />
           </WorkspacePage>
           <WorkspacePage active={activeNav === 'roots'}>
-            <Settings
+            <RootSettings
               data={data}
               warnings={warnings}
               onSaveConfig={handleSaveConfig}

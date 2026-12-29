@@ -29,7 +29,7 @@ import {
   IconX,
 } from '../lib/icons';
 import { statusMeta } from '../lib/status';
-import { StatusBadge } from './StatusBadge';
+import { StatusBadge } from '../components/StatusBadge';
 import { ProjectTodos } from './ProjectTodos';
 
 interface DetailDrawerProps {

@@ -12,7 +12,7 @@ import {
   IconFolderOpen,
   IconCheck,
 } from '../lib/icons';
-import { StatusBadge } from './StatusBadge';
+import { StatusBadge } from '../components/StatusBadge';
 
 interface ProjectCardProps {
   item: DashboardProject;

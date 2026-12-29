@@ -26,7 +26,7 @@ import {
   IconX,
 } from '../lib/icons';
 import { STATUS_META } from '../lib/status';
-import type { NavKey } from './Sidebar';
+import type { NavKey } from '../components/Sidebar';
 import { ProjectCard } from './ProjectCard';
 import { ProjectList } from './ProjectList';
 import { ScanProgress } from './ScanProgress';

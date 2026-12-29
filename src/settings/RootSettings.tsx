@@ -14,7 +14,7 @@ import {
   IconWarning,
 } from '../lib/icons';
 
-interface SettingsProps {
+interface RootSettingsProps {
   data: DashboardData;
   warnings: string[];
   onSaveConfig: (config: AppConfig, notice: string, rescan?: boolean) => Promise<void>;
@@ -28,7 +28,7 @@ function isWindowsAbsolutePath(path: string): boolean {
   return /^[A-Za-z]:\\/.test(path) || /^\\\\[^\\]+\\[^\\]+/.test(path);
 }
 
-export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsProps) {
+export function RootSettings({ data, warnings, onSaveConfig, onReveal }: RootSettingsProps) {
   const { config } = data;
 
   const { roots, ignore: { names, paths } } = config;

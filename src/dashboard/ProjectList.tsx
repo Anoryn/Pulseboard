@@ -3,7 +3,7 @@ import type { DashboardProject, RuleConfig } from '../lib/api';
 import { formatNumber, formatRelativeTime, projectLocation } from '../lib/format';
 import { IconExternal, IconFolderOpen } from '../lib/icons';
 import { projectHints, projectTags } from '../lib/status';
-import { StatusBadge } from './StatusBadge';
+import { StatusBadge } from '../components/StatusBadge';
 
 interface ProjectListProps {
   items: DashboardProject[];

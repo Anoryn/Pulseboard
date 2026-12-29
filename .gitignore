@@ -1,8 +1,13 @@
-target/
-src-tauri/gen/
-/node_modules
-/dist
-/cache/*
-!/cache/.gitkeep
-*.log
+# 前端依赖与构建产物
+/node_modules/
+/dist/
 /pnpm-workspace.yaml
+
+# Rust 与 Tauri 生成文件
+target/
+/src-tauri/gen/
+
+# 本机数据与工具记录
+/cache/
+/.workbuddy/
+*.log

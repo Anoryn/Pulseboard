@@ -32,10 +32,16 @@ fs.writeFileSync(source, [
 
 const streams = [];
 const requests = [];
+let healthChecks = 0;
+let serviceReady = true;
 let mode = 'hold';
 const delta = (text) => 'data: ' + JSON.stringify({ choices: [{ delta: { content: text } }] }) + '\r\n\r\n';
 const server = http.createServer((req, res) => {
-  if (req.url === '/health') return res.end('{"status":"ok"}');
+  if (req.url === '/health') {
+    healthChecks++;
+    if (!serviceReady) return res.writeHead(503).end('{"status":"loading"}');
+    return res.end('{"status":"ok"}');
+  }
   if (req.url !== '/v1/chat/completions') {
     res.writeHead(404);
     return res.end();
@@ -45,6 +51,7 @@ const server = http.createServer((req, res) => {
   req.on('data', (part) => { body += part; });
   req.on('end', () => {
     requests.push(JSON.parse(body));
+    if (mode === 'error') return res.writeHead(500).end('internal-detail ' + base);
     if (mode === 'legacy') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ choices: [{ message: { content: '兼容完整响应' } }] }));
@@ -102,10 +109,44 @@ async function run() {
     const click = (name) => button(name).click();
     const shown = (text) => page.getByText(text, { exact: true }).waitFor();
     const snapshot = (name) => page.screenshot({ path: path.join(output, name + '.png'), animations: 'disabled' });
+    const readConfig = () => JSON.parse(fs.readFileSync(path.join(cache, 'config.json'), 'utf8'));
+    const saveAi = async () => {
+      await click('保存配置');
+      // The save button changes its name while the write is still in progress.
+      await button('撤销修改').waitFor({ state: 'hidden' });
+      await shown('本地 AI 配置已保存');
+    };
+    const checkWidth = async () => {
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+    };
     const rows = page.locator('.drawer-todo-row');
     const summary = page.locator('.ai-insight__summary');
 
+    const checkPresentation = async () => {
+      const contents = await page.evaluate(() => [
+        document.body.innerText,
+        ...Array.from(document.querySelectorAll('[title], [aria-label]'), el =>
+          [el.title, el.getAttribute('aria-label')].join(' ')),
+      ].join('\n'));
+      assert.doesNotMatch(contents, /drawer-smoke-|关注评分|复用缓存|本次重新解析|采集信息|rules\.json|增量扫描|全量扫描|达到阈值|internal-detail/i);
+    };
+    await button('查看项目 Harbor 详情').waitFor();
+    await snapshot('overview');
+    await checkPresentation();
+    await page.getByLabel('搜索项目', { exact: true }).fill(path.join(root, 'Harbor'));
+    await page.getByText('匹配 1 个项目', { exact: true }).waitFor();
+    await page.getByTitle('列表视图').click();
+    await checkPresentation();
+    await page.getByTitle('卡片视图').click();
+    await page.getByTitle('清除搜索').click();
     await click('查看项目 Harbor 详情');
+    await shown('我的备注');
+    await checkPresentation();
+    await click('查看完整路径');
+    await shown(path.join(root, 'Harbor').replaceAll('\\', '/'));
+    await click('收起路径');
+    await checkPresentation();
+    console.log('PASS overview, search by full path, list and drawer presentation');
     await click('AI 洞察');
     await shown('建议先处理');
     assert.equal(requests[0].stream, true);
@@ -125,10 +166,14 @@ async function run() {
     await click('重新生成');
     await page.getByText(/输出意外中断/).first().waitFor();
     assert.equal(await summary.count(), 0);
+    mode = 'error';
+    await click('重新生成');
+    await shown('暂时无法生成摘要，请重试或检查本地 AI 设置。');
+    await checkPresentation();
     mode = 'legacy';
     await click('重新生成');
     await shown('兼容完整响应');
-    console.log('PASS incomplete stream rejected and plain JSON accepted');
+    console.log('PASS incomplete stream rejected, service error kept private and plain JSON accepted');
 
     assert.equal(await rows.count(), 30);
     await click('加载更多 · 还剩 32 条');
@@ -150,6 +195,9 @@ async function run() {
     await search.fill('归档');
     assert.equal(await rows.count(), 1);
     await snapshot('filtered');
+    await search.press('Escape');
+    assert.equal(await search.inputValue(), '');
+    assert.equal(await page.getByRole('dialog').isVisible(), true);
     console.log('PASS 30/60/62 rows, search, filter, empty result, editor line 62');
 
     mode = 'hold';
@@ -179,6 +227,226 @@ async function run() {
     assert.equal(await summary.count(), 0);
     assert.deepEqual(errors, []);
     console.log('PASS cancel before first byte, no stale text or WebView errors');
+
+    await page.keyboard.press('Escape');
+    await click('本地 AI');
+    await shown('已连接本机服务');
+    assert.equal(await button('启动模型').count() + await button('停止模型').count(), 0);
+    await snapshot('ai-connected');
+    await page.getByText('高级设置', { exact: true }).click();
+    await page.locator('#ai-port').fill('0');
+    await click('保存配置');
+    await page.getByRole('alert').filter({ hasText: '服务端口' }).waitFor();
+    await page.locator('#ai-enabled').click();
+    await saveAi();
+    assert.equal(readConfig().ai.enabled, false);
+    assert.equal(readConfig().ai.port, server.address().port);
+    assert.equal(readConfig().ai.models_dir, base);
+    assert.equal(await button('刷新状态').count(), 0);
+    assert.equal(await page.locator('#ai-port, #ai-model, #ai-models-dir').count(), 0);
+    const checksWhenOff = healthChecks;
+    await snapshot('ai-off');
+    console.log('PASS external service controls, invalid hidden draft discarded, saved AI parameters retained');
+
+    await page.setViewportSize({ width: 900, height: 600 });
+    await click('根目录与忽略');
+    const ignore = page.locator('#ignore-name-input');
+    const seconds = page.getByLabel('刷新间隔秒数');
+    await shown('项目根目录');
+    assert.equal(await ignore.isVisible() || await seconds.isVisible(), false);
+    await checkWidth();
+    await snapshot('roots');
+    await page.getByText('忽略规则', { exact: true }).click();
+    await ignore.fill('example/subdir');
+    await ignore.press('Enter');
+    await page.getByRole('alert').filter({ hasText: '不支持通配符' }).waitFor();
+    await ignore.fill('archive');
+    await ignore.press('Enter');
+    await button('移除忽略名称 archive').waitFor();
+    await page.getByText('定时刷新间隔', { exact: true }).click();
+    await seconds.fill('9');
+    await click('保存间隔');
+    await page.getByRole('alert').filter({ hasText: '86400' }).waitFor();
+    await click('5 分钟');
+    await checkWidth();
+    await snapshot('roots-expanded');
+
+    await click('规则设置');
+    const threshold = page.locator('#rule-todo-threshold');
+    await threshold.fill('301');
+    assert.equal(await button('保存规则').isDisabled(), true);
+    assert.equal(await threshold.getAttribute('aria-invalid'), 'true');
+    await threshold.fill('300');
+    await page.locator('#rule-check-tests').click();
+    await click('根目录与忽略');
+    assert.equal(await seconds.inputValue(), '300');
+    await click('保存间隔');
+    await shown('刷新间隔已保存');
+    await click('总览');
+    await button('刷新').waitFor();
+    // Rule edits should reassess the saved 62-item snapshot, not pick up this
+    // new TODO until the next explicit filesystem refresh.
+    fs.appendFileSync(source, '\n// TODO 等待下一次扫描');
+    await click('规则设置');
+    assert.equal(await threshold.inputValue(), '300');
+    assert.equal(await page.locator('#rule-check-tests').getAttribute('aria-checked'), 'false');
+    await page.locator('#rule-check-readme').click();
+    await click('保存规则');
+    await shown('规则已保存');
+    assert.equal(await button('保存规则').isDisabled(), true);
+    await checkWidth();
+    await snapshot('rules');
+    assert.deepEqual(readConfig().ignore.names, ['archive']);
+    assert.equal(readConfig().refresh_interval_sec, 300);
+    assert.equal(readConfig().rules.todo_threshold, 300);
+    assert.equal(readConfig().ai.enabled, false);
+    console.log('PASS collapsed settings, narrow layout, ignore and interval checks, drafts across pages, 300-item threshold');
+
+    await click('本地 AI');
+    assert.equal(await button('刷新状态').count(), 0);
+    await click('总览');
+    await page.locator('.auto-refresh--on').waitFor();
+    await button('刷新').waitFor();
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await page.getByTitle('列表视图').click();
+    assert.equal(await page.locator('.project-table th').filter({ hasText: '提示' }).count(), 0);
+    await page.getByTitle('卡片视图').click();
+    await click('查看项目 Harbor 详情');
+    await shown('我的备注');
+    const drawer = page.getByRole('dialog');
+    await shown('62 处标记');
+    assert.doesNotMatch(await drawer.innerText(), /AI 洞察|设置本地 AI|未启用检查|缺少测试|依赖清单|最近提交/);
+    assert.equal(await drawer.locator('.check-chip').count(), 0);
+    assert.equal(await button('保存备注').isDisabled(), true);
+    await snapshot('drawer-off');
+    await page.keyboard.press('Escape');
+    assert.equal(healthChecks, checksWhenOff);
+    await click('本地 AI');
+    await page.locator('#ai-enabled').click();
+    await shown('已连接本机服务');
+    await saveAi();
+    assert.equal(readConfig().ai.enabled, true);
+    await click('总览');
+    await click('查看项目 Harbor 详情');
+    await button('AI 洞察').waitFor();
+    mode = 'legacy';
+    await click('AI 洞察');
+    await shown('兼容完整响应');
+    const prompt = requests.at(-1).messages.at(-1).content;
+    assert.match(prompt, /当前状态：活跃中/);
+    assert.doesNotMatch(prompt, /缺少测试|已达到提醒数量/);
+    await page.keyboard.press('Escape');
+    assert.deepEqual(errors, []);
+    console.log('PASS disabled checks, no AI probes when off, re-enable without losing settings');
+
+    fs.writeFileSync(path.join(cache, 'rules.json'), JSON.stringify({
+      ...readConfig().rules, todo_threshold: 4200,
+    }));
+    await click('刷新');
+    await button('刷新').waitFor();
+    await click('查看项目 Harbor 详情');
+    await shown('63 处标记');
+    await page.keyboard.press('Escape');
+    await click('规则设置');
+    await page.locator('#todo-warning').waitFor();
+    assert.equal(await threshold.inputValue(), '4200');
+    await page.locator('#rule-check-readme').click();
+    await click('保存规则');
+    await shown('规则已保存');
+    assert.equal(readConfig().rules.todo_threshold, 4200);
+    // A settings save can pick up external rule edits. The status should then
+    // reflect the new rules but still use the existing filesystem snapshot.
+    fs.appendFileSync(source, '\n// TODO 尚未刷新');
+    fs.writeFileSync(path.join(cache, 'rules.json'), JSON.stringify({
+      ...readConfig().rules, todo_threshold: 63,
+    }));
+    await click('根目录与忽略');
+    await click('关闭定时');
+    await click('保存间隔');
+    await shown('刷新间隔已保存');
+    assert.equal(readConfig().refresh_interval_sec, 0);
+    await click('总览');
+    assert.equal(await page.locator('.auto-refresh').count(), 0);
+    await button('刷新').waitFor();
+    await click('查看项目 Harbor 详情');
+    await shown('README 已检测到');
+    assert.equal(await drawer.locator('.check-chip').count(), 1);
+    await shown('63 处标记');
+    await drawer.getByText('有 63 条待办，已达到提醒数量（63 条）', { exact: true }).waitFor();
+    assert.deepEqual(errors, []);
+    console.log('PASS cached reassessment, legacy threshold retained, external rules, single check displayed');
+
+    await page.keyboard.press('Escape');
+    const oldConfig = readConfig();
+    await click('根目录与忽略');
+    await click('5 分钟');
+    await seconds.fill('0');
+    assert.equal(await button('保存间隔').isDisabled(), true);
+    await click('本地 AI');
+    const aiSwitch = page.locator('#ai-enabled');
+    await aiSwitch.click();
+    await aiSwitch.click();
+    await shown('已连接本机服务');
+    assert.equal(await button('保存配置').count(), 0);
+    await click('总览');
+    fs.writeFileSync(path.join(cache, 'config.json'), JSON.stringify({
+      ...oldConfig, refresh_interval_sec: 60, ai: { ...oldConfig.ai, enabled: false },
+    }));
+    await click('刷新');
+    await button('刷新').waitFor();
+    await click('根目录与忽略');
+    assert.equal(await seconds.inputValue(), '60');
+    assert.equal(await button('保存间隔').isDisabled(), true);
+    await click('本地 AI');
+    assert.equal(await aiSwitch.getAttribute('aria-checked'), 'false');
+    assert.equal(await button('刷新状态').count(), 0);
+    await click('总览');
+    console.log('PASS reverted settings follow changes from disk');
+
+    const oldModels = path.join(base, 'old-models');
+    const newModels = path.join(base, 'new-models');
+    fs.mkdirSync(path.join(oldModels, 'sub'), { recursive: true });
+    fs.mkdirSync(newModels);
+    fs.writeFileSync(path.join(oldModels, 'sub', 'manual.gguf'), '');
+    fs.writeFileSync(path.join(oldModels, 'preferred-chat.gguf'), '');
+    fs.writeFileSync(path.join(newModels, 'new-chat.gguf'), '');
+    const legacyAi = { ...oldConfig.ai, port: 0, models_dir: oldModels, model: 'sub/manual.gguf' };
+    fs.writeFileSync(path.join(cache, 'config.json'), JSON.stringify({ ...oldConfig, ai: legacyAi }));
+    await click('刷新');
+    await button('刷新').waitFor();
+    await click('本地 AI');
+    await page.locator('#ai-enabled').click();
+    await saveAi();
+    assert.deepEqual(readConfig().ai, { ...legacyAi, enabled: false });
+    await page.locator('#ai-enabled').click();
+    await click('保存配置');
+    await page.getByRole('alert').filter({ hasText: '服务端口' }).waitFor();
+    assert.equal(readConfig().ai.enabled, false);
+    assert.deepEqual(errors, []);
+    console.log('PASS disable with invalid saved port, validate again before enabling');
+
+    // Keep the fixture port reserved but report it as unready. This exposes
+    // the model picker without starting a real llama process.
+    serviceReady = false;
+    await page.locator('#ai-port').fill(String(server.address().port));
+    await saveAi();
+    await shown('端口已占用，服务未就绪');
+    const model = page.locator('#ai-model');
+    assert.equal(await model.locator('option:checked').innerText(), 'manual.gguf');
+    await model.selectOption('');
+    assert.doesNotMatch(await page.locator('main').innerText(), /自动选择 · manual\.gguf/);
+    await saveAi();
+    await shown('自动选择 · preferred-chat.gguf');
+    await page.getByText('程序和模型目录', { exact: true }).click();
+    await page.locator('#ai-models-dir').fill(newModels);
+    await model.waitFor({ state: 'hidden' });
+    await saveAi();
+    await shown('自动选择 · new-chat.gguf');
+    assert.doesNotMatch(await model.innerText(), /manual\.gguf|preferred-chat\.gguf/);
+    assert.equal(readConfig().ai.models_dir, newModels);
+    assert.equal(readConfig().ai.model, null);
+    assert.deepEqual(errors, []);
+    console.log('PASS relative model, automatic selection and model directory change');
   } catch (error) {
     console.error('Desktop process', app.exitCode, app.signalCode);
     if (page && !page.isClosed()) {

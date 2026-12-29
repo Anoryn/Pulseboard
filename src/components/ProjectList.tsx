@@ -1,8 +1,8 @@
 import { memo } from 'react';
 import type { DashboardProject, RuleConfig } from '../lib/api';
-import { formatNumber, formatRelativeTime } from '../lib/format';
+import { formatNumber, formatRelativeTime, projectLocation } from '../lib/format';
 import { IconExternal, IconFolderOpen } from '../lib/icons';
-import { projectTags } from '../lib/status';
+import { projectHints, projectTags } from '../lib/status';
 import { StatusBadge } from './StatusBadge';
 
 interface ProjectListProps {
@@ -18,6 +18,9 @@ export const ProjectList = memo(function ProjectList({
   onOpen,
   onReveal,
 }: ProjectListProps) {
+  const rows = items.map((item) => ({ item, ...projectHints(item, rules) }));
+  const showHints = rows.some(({ missingReadme, missingTests }) => missingReadme || missingTests);
+
   return (
     <div className="project-table-wrap">
       <table className="project-table">
@@ -25,17 +28,17 @@ export const ProjectList = memo(function ProjectList({
           <tr>
             <th>项目</th>
             <th>状态</th>
-            <th>判定依据</th>
+            <th>状态原因</th>
             <th>语言 / 技术栈</th>
-            <th className="align-right">TODO</th>
+            <th className="align-right">待办</th>
             <th className="align-right">未提交</th>
             <th className="align-right">最近改动</th>
             <th>分支</th>
-            <th>提示</th>
+            {showHints && <th>提示</th>}
           </tr>
         </thead>
         <tbody>
-          {items.map((item) => {
+          {rows.map(({ item, missingReadme, missingTests }) => {
             const { project, assessment } = item;
             const { labels, title } = projectTags(project.structure, 2);
             return (
@@ -60,14 +63,14 @@ export const ProjectList = memo(function ProjectList({
                   <button
                     type="button"
                     className="cell-project__path"
-                    title={`在资源管理器中定位：${project.path}`}
+                    title={`在资源管理器中定位：${project.name}`}
                     onClick={(event) => {
                       event.stopPropagation();
                       onReveal(project.path);
                     }}
                   >
                     <IconFolderOpen size={12} />
-                    <span>{project.path}</span>
+                    <span>{projectLocation(project.path)}</span>
                     <IconExternal size={11} />
                   </button>
                 </td>
@@ -92,19 +95,15 @@ export const ProjectList = memo(function ProjectList({
                 <td className="cell-branch" title={project.git.branch ?? (project.git.is_repo ? '分离 HEAD' : '非 Git 仓库')}>
                   {project.git.branch ?? '—'}
                 </td>
-                <td>
-                  <div className="cell-tags">
-                    {rules.check_readme && !project.structure.has_readme ? (
-                      <span className="hint-chip">缺 README</span>
-                    ) : null}
-                    {rules.check_tests && !project.structure.has_tests ? (
-                      <span className="hint-chip">缺测试</span>
-                    ) : null}
-                    {(!rules.check_readme || project.structure.has_readme) && (!rules.check_tests || project.structure.has_tests) ? (
-                      <span className="text-muted">—</span>
-                    ) : null}
-                  </div>
-                </td>
+                {showHints && (
+                  <td>
+                    <div className="cell-tags">
+                      {missingReadme && <span className="hint-chip">缺 README</span>}
+                      {missingTests && <span className="hint-chip">缺测试</span>}
+                      {!missingReadme && !missingTests && <span className="text-muted">—</span>}
+                    </div>
+                  </td>
+                )}
               </tr>
             );
           })}

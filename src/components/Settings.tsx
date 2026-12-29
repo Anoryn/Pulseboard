@@ -1,12 +1,15 @@
-import { useEffect, useState } from 'react';
-import { pickProjectFolder, type AppConfig, type DashboardData } from '../lib/api';
-import { normalizeInputPath } from '../lib/format';
+import { useState } from 'react';
+import { errorMessage, pickProjectFolder, type AppConfig, type DashboardData } from '../lib/api';
+import { formatInterval, normalizeInputPath } from '../lib/format';
 import {
   IconAlert,
+  IconChevronDown,
+  IconClock,
   IconExternal,
   IconFolder,
   IconFolderOpen,
   IconPlus,
+  IconSliders,
   IconTrash,
   IconWarning,
 } from '../lib/icons';
@@ -18,7 +21,8 @@ interface SettingsProps {
   onReveal: (path: string) => void;
 }
 
-const INTERVAL_PRESETS = [60, 300, 900, 1800];
+const INTERVAL_PRESETS = [0, 60, 300, 900, 1800];
+type Section = 'roots' | 'ignore' | 'interval';
 
 function isWindowsAbsolutePath(path: string): boolean {
   return /^[A-Za-z]:\\/.test(path) || /^\\\\[^\\]+\\[^\\]+/.test(path);
@@ -28,26 +32,36 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
   const { config } = data;
 
   const { roots, ignore: { names, paths } } = config;
-  const [interval, setInterval] = useState<string>(String(config.refresh_interval_sec));
+  const [intervalDraft, setIntervalDraft] = useState<string | null>(null);
+  const interval = intervalDraft ?? String(config.refresh_interval_sec);
+  const intervalChanged = interval !== String(config.refresh_interval_sec);
 
   const [rootInput, setRootInput] = useState('');
   const [nameInput, setNameInput] = useState('');
   const [pathInput, setPathInput] = useState('');
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ section: Section; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    setInterval(String(config.refresh_interval_sec));
-  }, [config.refresh_interval_sec]);
+  const editInterval = (value: string) => {
+    setIntervalDraft(value === String(config.refresh_interval_sec) ? null : value);
+    setError(null);
+  };
 
-  const persist = async (next: AppConfig, notice: string, rescan = true): Promise<boolean> => {
+  const showError = (section: Section, message: string) => setError({ section, message });
+  const renderError = (section: Section) => error?.section === section && (
+    <div className="inline-error" role="alert">
+      <IconAlert size={15} /> <span>{error.message}</span>
+    </div>
+  );
+
+  const persist = async (section: Section, next: AppConfig, notice: string): Promise<boolean> => {
     setBusy(true);
     setError(null);
     try {
-      await onSaveConfig(next, notice, rescan);
+      await onSaveConfig(next, notice, section !== 'interval');
       return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存配置失败');
+      showError(section, errorMessage(err, '保存配置失败'));
       return false;
     } finally {
       setBusy(false);
@@ -61,7 +75,7 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
       const folder = await pickProjectFolder();
       if (folder) setRootInput(folder);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '无法选择目录');
+      showError('roots', errorMessage(err, '无法选择目录'));
     } finally {
       setBusy(false);
     }
@@ -70,14 +84,15 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
   const addRoot = async () => {
     const cleaned = normalizeInputPath(rootInput);
     if (!cleaned || !isWindowsAbsolutePath(cleaned)) {
-      setError('请输入有效的 Windows 根目录绝对路径，例如 D:\\Projects');
+      showError('roots', '请输入有效的 Windows 根目录绝对路径，例如 D:\\Projects');
       return;
     }
     if (roots.some((item) => normalizeInputPath(item).toLowerCase() === cleaned.toLowerCase())) {
-      setError('该根目录已存在，请勿重复添加');
+      showError('roots', '该根目录已存在，请勿重复添加');
       return;
     }
     const ok = await persist(
+      'roots',
       { ...config, roots: [...roots, cleaned] },
       '根目录已添加并保存',
     );
@@ -86,6 +101,7 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
 
   const removeRoot = async (target: string) => {
     await persist(
+      'roots',
       { ...config, roots: roots.filter((item) => item !== target) },
       '根目录已移除并保存',
     );
@@ -94,14 +110,19 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
   const addIgnoreName = async () => {
     const cleaned = nameInput.trim();
     if (!cleaned) {
-      setError('请输入要忽略的目录或文件名');
+      showError('ignore', '请输入要忽略的目录或文件名');
+      return;
+    }
+    if (/[\\/:*?"<>|]/.test(cleaned)) {
+      showError('ignore', '请填写完整的目录名或文件名。路径请填入「忽略绝对路径」，不支持通配符。');
       return;
     }
     if (names.some((item) => item.toLowerCase() === cleaned.toLowerCase())) {
-      setError('该忽略名称已存在');
+      showError('ignore', '该忽略名称已存在');
       return;
     }
     const ok = await persist(
+      'ignore',
       { ...config, ignore: { ...config.ignore, names: [...names, cleaned] } },
       '忽略名称已保存',
     );
@@ -110,6 +131,7 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
 
   const removeIgnoreName = async (target: string) => {
     await persist(
+      'ignore',
       { ...config, ignore: { ...config.ignore, names: names.filter((item) => item !== target) } },
       '忽略名称已移除并保存',
     );
@@ -118,14 +140,15 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
   const addIgnorePath = async () => {
     const cleaned = normalizeInputPath(pathInput);
     if (!cleaned || !isWindowsAbsolutePath(cleaned)) {
-      setError('请输入要忽略的 Windows 绝对路径，例如 D:\\Projects\\Temp');
+      showError('ignore', '请输入要忽略的 Windows 绝对路径，例如 D:\\Projects\\Temp');
       return;
     }
     if (paths.some((item) => normalizeInputPath(item).toLowerCase() === cleaned.toLowerCase())) {
-      setError('该忽略路径已存在');
+      showError('ignore', '该忽略路径已存在');
       return;
     }
     const ok = await persist(
+      'ignore',
       { ...config, ignore: { ...config.ignore, paths: [...paths, cleaned] } },
       '忽略路径已保存',
     );
@@ -134,18 +157,21 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
 
   const removeIgnorePath = async (target: string) => {
     await persist(
+      'ignore',
       { ...config, ignore: { ...config.ignore, paths: paths.filter((item) => item !== target) } },
       '忽略路径已移除并保存',
     );
   };
 
   const saveInterval = async () => {
+    if (!intervalChanged) return;
     const parsed = Number(interval);
-    if (!Number.isInteger(parsed) || parsed < 10 || parsed > 86400) {
-      setError('刷新间隔需为 10 ~ 86400 之间的整数秒');
+    if (!interval.trim() || !Number.isInteger(parsed) || (parsed !== 0 && parsed < 10) || parsed > 86400) {
+      showError('interval', '请输入 10 到 86400 之间的整数秒，或设为 0 关闭定时刷新。');
       return;
     }
-    await persist({ ...config, refresh_interval_sec: parsed }, '刷新间隔已保存', false);
+    const ok = await persist('interval', { ...config, refresh_interval_sec: parsed }, '刷新间隔已保存');
+    if (ok) setIntervalDraft(null);
   };
 
   return (
@@ -153,8 +179,11 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
       <header className="page-header">
         <div className="page-header__text">
           <h1 className="page-title">根目录与忽略</h1>
-          <p className="page-subtitle">配置自动发现的项目目录、跳过规则与后台刷新节奏</p>
+          <p className="page-subtitle">选择要扫描的目录，按需排除文件或调整刷新间隔。</p>
         </div>
+        <button className="btn btn--secondary btn--sm" type="button" onClick={() => onReveal(data.cache_dir)}>
+          <IconFolderOpen size={15} /> 打开数据目录
+        </button>
       </header>
 
       {warnings.length > 0 ? (
@@ -166,12 +195,6 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
               <p key={`${warning}-${index}`}>{warning}</p>
             ))}
           </div>
-        </div>
-      ) : null}
-
-      {error ? (
-        <div className="inline-error" role="alert">
-          <IconAlert size={15} /> <span>{error}</span>
         </div>
       ) : null}
 
@@ -192,7 +215,8 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
             <input
               type="text"
               value={rootInput}
-              onChange={(event) => setRootInput(event.target.value)}
+              disabled={busy}
+              onChange={(event) => { setRootInput(event.target.value); setError(null); }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && !busy && !event.nativeEvent.isComposing) void addRoot();
               }}
@@ -203,12 +227,13 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
           <button type="button" className="btn btn--secondary" onClick={() => void browse()} disabled={busy}>
             <IconFolderOpen size={15} /> 浏览
           </button>
-          <button type="button" className="btn btn--primary" onClick={() => void addRoot()} disabled={busy}>
+          <button type="button" className="btn btn--primary" onClick={() => void addRoot()} disabled={busy || !rootInput.trim()}>
             <IconPlus size={15} /> 添加
           </button>
         </div>
 
-        {roots.length > 0 ? (
+        {renderError('roots')}
+        {roots.length > 0 && (
           <ul className="path-list">
             {roots.map((root) => (
               <li className="path-list__item" key={root}>
@@ -238,20 +263,17 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
               </li>
             ))}
           </ul>
-        ) : (
-          <div className="settings-empty">尚未添加根目录。添加后即可自动采集项目信息。</div>
         )}
       </section>
 
-      <section className="settings-card">
-        <div className="settings-card__head">
-          <div>
-            <h2 className="settings-card__title">忽略规则</h2>
-            <p className="settings-card__desc">
-              按名称或绝对路径跳过项目、目录和文件。Git 未提交数按整个仓库统计。
-            </p>
-          </div>
-        </div>
+      <details className="settings-card settings-options">
+        <summary>
+          <IconSliders size={16} />
+          <span className="settings-card__title">忽略规则</span>
+          <span className="settings-options__value num">{names.length + paths.length} 条</span>
+          <IconChevronDown size={16} />
+        </summary>
+        <p className="settings-card__desc">按名称或绝对路径跳过项目、目录和文件。Git 未提交数按整个仓库统计。</p>
 
         <div className="settings-two-col">
           <div className="settings-subcard">
@@ -265,7 +287,8 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
                 className="text-input"
                 type="text"
                 value={nameInput}
-                onChange={(event) => setNameInput(event.target.value)}
+                disabled={busy}
+                onChange={(event) => { setNameInput(event.target.value); setError(null); }}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' && !busy && !event.nativeEvent.isComposing) void addIgnoreName();
                 }}
@@ -275,14 +298,13 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
                 type="button"
                 className="btn btn--secondary"
                 onClick={() => void addIgnoreName()}
-                disabled={busy}
+                disabled={busy || !nameInput.trim()}
               >
                 <IconPlus size={14} /> 添加
               </button>
             </div>
-            <div className="chip-list">
-              {names.length > 0 ? (
-                names.map((name) => (
+            {names.length > 0 && <div className="chip-list">
+              {names.map((name) => (
                   <span className="removable-chip" key={name}>
                     {name}
                     <button
@@ -295,11 +317,8 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
                       ×
                     </button>
                   </span>
-                ))
-              ) : (
-                <span className="text-muted">暂无忽略名称</span>
-              )}
-            </div>
+              ))}
+            </div>}
           </div>
 
           <div className="settings-subcard">
@@ -313,7 +332,8 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
                 className="text-input"
                 type="text"
                 value={pathInput}
-                onChange={(event) => setPathInput(event.target.value)}
+                disabled={busy}
+                onChange={(event) => { setPathInput(event.target.value); setError(null); }}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' && !busy && !event.nativeEvent.isComposing) void addIgnorePath();
                 }}
@@ -323,14 +343,13 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
                 type="button"
                 className="btn btn--secondary"
                 onClick={() => void addIgnorePath()}
-                disabled={busy}
+                disabled={busy || !pathInput.trim()}
               >
                 <IconPlus size={14} /> 添加
               </button>
             </div>
-            <div className="chip-list chip-list--column">
-              {paths.length > 0 ? (
-                paths.map((path) => (
+            {paths.length > 0 && <div className="chip-list chip-list--column">
+              {paths.map((path) => (
                   <span className="removable-chip removable-chip--path" key={path} title={path}>
                     <span className="removable-chip__text">{path}</span>
                     <button
@@ -343,31 +362,33 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
                       ×
                     </button>
                   </span>
-                ))
-              ) : (
-                <span className="text-muted">暂无忽略路径</span>
-              )}
-            </div>
+              ))}
+            </div>}
           </div>
         </div>
-      </section>
+        {renderError('ignore')}
+      </details>
 
-      <section className="settings-card">
-        <div className="settings-card__head">
-          <div>
-            <h2 className="settings-card__title">定时刷新间隔</h2>
-            <p className="settings-card__desc">后台按此间隔执行增量扫描，仅重新采集发生变化的项目。</p>
-          </div>
-        </div>
+      <details className="settings-card settings-options">
+        <summary>
+          <IconClock size={16} />
+          <span className="settings-card__title">定时刷新间隔</span>
+          <span className="settings-options__value num">
+            {intervalChanged && '未保存 · '}{config.refresh_interval_sec ? formatInterval(config.refresh_interval_sec) : '定时刷新已关闭'}
+          </span>
+          <IconChevronDown size={16} />
+        </summary>
+        <p className="settings-card__desc">关闭定时刷新后，启动应用、修改根目录或忽略规则时仍会刷新。</p>
         <div className="input-row">
           <div className="number-input-wrap">
             <input
               className="text-input num"
               type="number"
-              min={10}
+              min={0}
               max={86400}
               value={interval}
-              onChange={(event) => setInterval(event.target.value)}
+              disabled={busy}
+              onChange={(event) => editInterval(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && !busy && !event.nativeEvent.isComposing) void saveInterval();
               }}
@@ -380,19 +401,21 @@ export function Settings({ data, warnings, onSaveConfig, onReveal }: SettingsPro
               <button
                 key={preset}
                 type="button"
-                className={`preset-chip num ${Number(interval) === preset ? 'preset-chip--active' : ''}`}
-                onClick={() => setInterval(String(preset))}
+                className="preset-chip num"
+                disabled={busy}
+                aria-pressed={interval === String(preset)}
+                onClick={() => editInterval(String(preset))}
               >
-                {preset >= 60 ? `${preset / 60} 分钟` : `${preset} 秒`}
+                {preset ? `${preset / 60} 分钟` : '关闭定时'}
               </button>
             ))}
           </div>
-          <button type="button" className="btn btn--primary" onClick={() => void saveInterval()} disabled={busy}>
+          <button type="button" className="btn btn--primary" onClick={() => void saveInterval()} disabled={busy || !intervalChanged}>
             保存间隔
           </button>
         </div>
-        <p className="settings-footnote">保存后按新间隔自动刷新，也可以在总览页手动刷新。</p>
-      </section>
+        {renderError('interval')}
+      </details>
     </div>
   );
 }

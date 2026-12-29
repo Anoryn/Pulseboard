@@ -42,24 +42,21 @@ export function formatNumber(value: number): string {
   return numberFormat.format(value);
 }
 
-export function formatDuration(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) return '—';
-  if (ms < 1000) return `${Math.round(ms)} 毫秒`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} 秒`;
-  const minutes = Math.floor(ms / 60_000);
-  const seconds = Math.round((ms % 60_000) / 1000);
-  return `${minutes} 分 ${seconds} 秒`;
+/** Show the project and its parent without the drive, network share or user profile. */
+export function projectLocation(path: string): string {
+  const parts = path.replace(/\\/g, '/')
+    .replace(/^\/\/[^/]+\/[^/]+\/?/, '')
+    .replace(/^[a-z]:\//i, '')
+    .replace(/^Users\/[^/]+\//i, '')
+    .split('/').filter(Boolean);
+  return parts.slice(-2).join(' / ') || '打开项目目录';
 }
 
 export function formatInterval(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return '未启用';
-  if (seconds < 60) return `每 ${seconds} 秒`;
-  if (seconds < 3600) {
-    const min = seconds / 60;
-    return `每 ${Number.isInteger(min) ? min : min.toFixed(1)} 分钟`;
-  }
-  const hours = seconds / 3600;
-  return `每 ${Number.isInteger(hours) ? hours : hours.toFixed(1)} 小时`;
+  if (seconds % 3600 === 0) return `每 ${seconds / 3600} 小时`;
+  if (seconds % 60 === 0) return `每 ${seconds / 60} 分钟`;
+  return `每 ${seconds} 秒`;
 }
 
 export function formatShortHash(hash: string | null | undefined): string {

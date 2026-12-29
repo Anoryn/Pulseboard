@@ -75,6 +75,18 @@ pub struct ProjectInfo {
     pub error: Option<String>,
 }
 
+impl ProjectInfo {
+    /// A drive or share root has no file name. The scanner uses the entire
+    /// path as its name in this case, which should stay out of titles and AI input.
+    pub fn display_name(&self) -> &str {
+        if self.name == self.path {
+            "根目录项目"
+        } else {
+            &self.name
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct IgnoreConfig {
     /// Exact absolute paths (or directories) to ignore.

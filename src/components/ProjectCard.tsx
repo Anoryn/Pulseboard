@@ -1,7 +1,7 @@
 import { memo } from 'react';
 import type { DashboardProject, RuleConfig } from '../lib/api';
-import { formatNumber, formatRelativeTime } from '../lib/format';
-import { projectTags, statusMeta } from '../lib/status';
+import { formatNumber, formatRelativeTime, projectLocation } from '../lib/format';
+import { projectHints, projectTags, statusMeta } from '../lib/status';
 import {
   IconAlert,
   IconBranch,
@@ -36,8 +36,7 @@ export const ProjectCard = memo(function ProjectCard({
 
   const branch = project.git.is_repo ? project.git.branch ?? '分离 HEAD' : '非 Git';
   const lastModified = formatRelativeTime(project.last_modified);
-  const missingReadme = rules.check_readme && !project.structure.has_readme;
-  const missingTests = rules.check_tests && !project.structure.has_tests;
+  const { missingReadme, missingTests } = projectHints(item, rules);
   const ReasonIcon = assessment.status === 'attention' ? IconAlert
     : assessment.status === 'active' ? IconCheck : IconClock;
 
@@ -61,11 +60,11 @@ export const ProjectCard = memo(function ProjectCard({
       <button
         type="button"
         className="project-card__path"
-        title={`在资源管理器中定位：${project.path}`}
+        title={`在资源管理器中定位：${project.name}`}
         onClick={() => onReveal(project.path)}
       >
         <IconFolderOpen size={13} />
-        <span className="project-card__path-text">{project.path}</span>
+        <span className="project-card__path-text">{projectLocation(project.path)}</span>
         <IconExternal size={12} className="project-card__path-icon" />
       </button>
 
@@ -85,7 +84,7 @@ export const ProjectCard = memo(function ProjectCard({
       <div className="project-card__metrics">
         <div className="project-card__metric" title={`TODO / FIXME / HACK 共 ${project.todo_count} 条`}>
           <strong className="num">{formatNumber(project.todo_count)}</strong>
-          <span>TODO</span>
+          <span>待办</span>
         </div>
         <div
           className="project-card__metric"
@@ -105,15 +104,15 @@ export const ProjectCard = memo(function ProjectCard({
           <IconBranch size={14} />
           <span>{branch}</span>
         </div>
-        {missingReadme && !reason.includes('README') && (
+        {missingReadme && (
           <span className="hint-chip"><IconFile size={12} /> 缺 README</span>
         )}
-        {missingTests && !reason.includes('测试') && (
+        {missingTests && (
           <span className="hint-chip"><IconFlask size={12} /> 缺测试</span>
         )}
         {project.error && (
-          <span className="hint-chip hint-chip--error" title={project.error}>
-            <IconAlert size={12} /> 采集异常
+          <span className="hint-chip hint-chip--error" title="部分信息未能读取，请检查项目目录后刷新">
+            <IconAlert size={12} /> 信息不完整
           </span>
         )}
       </div>

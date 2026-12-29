@@ -6,7 +6,6 @@ import type {
   ScanProgress as ScanProgressPayload,
 } from '../lib/api';
 import {
-  formatDuration,
   formatExactTime,
   formatInterval,
   formatNumber,
@@ -68,7 +67,7 @@ export function Dashboard({
   const [view, setView] = useState<ViewMode>('card');
   const [picking, setPicking] = useState(false);
   const [limit, setLimit] = useState(PAGE_SIZE);
-  const keyword = useDeferredValue(query.trim().toLowerCase());
+  const keyword = useDeferredValue(query.trim().toLowerCase().replace(/\\/g, '/'));
   const search = useRef<HTMLInputElement>(null);
   useEffect(() => {
     function focusSearch(event: KeyboardEvent) {
@@ -101,7 +100,7 @@ export function Dashboard({
         project.id,
         [
           project.name,
-          project.path,
+          project.path.replace(/\\/g, '/'),
           ...project.structure.languages,
           ...project.structure.tech_stack,
         ]
@@ -196,7 +195,7 @@ export function Dashboard({
         key: 'stalled',
         label: STATUS_META.stalled.label,
         value: counts.stalled,
-        hint: `超过 ${staleDays} 天无活动`,
+        hint: `至少 ${staleDays} 天无活动且没有待处理事项`,
         icon: IconClock,
         className: 'metric-tile--stalled',
       },
@@ -275,7 +274,7 @@ export function Dashboard({
               <select value={sortBy} onChange={(event) => handleSortChange(event.target.value as SortKey)}>
                 <option value="priority">默认优先级</option>
                 <option value="modified">最近改动</option>
-                <option value="todos">TODO 数</option>
+                <option value="todos">待办数</option>
                 <option value="dirty">未提交数</option>
               </select>
             </label>
@@ -389,29 +388,28 @@ export function Dashboard({
             <div className="scan-meta" title={formatExactTime(data.last_scan_at)}>
               <IconClock size={14} />
               {data.last_scan_at ? (
-                <span>{data.incremental ? '增量' : '全量'}扫描 · {formatRelativeTime(data.last_scan_at)}</span>
+                <span>上次刷新 · {formatRelativeTime(data.last_scan_at)}</span>
               ) : <span>尚未扫描</span>}
-              {data.scan_duration_ms > 0 && <span>· {formatDuration(data.scan_duration_ms)}</span>}
               <span>· {data.config.roots.length} 个根目录</span>
             </div>
           ))}
         </div>
         {!rootsEmpty && <div className="page-header__controls">
-          <button
+          {data.config.refresh_interval_sec > 0 && <button
             type="button"
             role="switch"
             aria-checked={autoRefresh}
             className={`auto-refresh ${autoRefresh ? 'auto-refresh--on' : ''}`}
             onClick={onToggleAutoRefresh}
-            title={`按配置间隔自动增量刷新（${formatInterval(data.config.refresh_interval_sec)}）`}
+            title={autoRefresh ? '本次打开期间暂停自动刷新' : `恢复自动刷新（${formatInterval(data.config.refresh_interval_sec)}）`}
           >
             <span className="auto-refresh__track">
               <span className="auto-refresh__thumb" />
             </span>
             <span className="auto-refresh__label">
-              自动刷新 <small className="num">{formatInterval(data.config.refresh_interval_sec)}</small>
+              自动刷新 <small className="num">{autoRefresh ? formatInterval(data.config.refresh_interval_sec) : '已暂停'}</small>
             </span>
-          </button>
+          </button>}
           <button type="button" className="btn btn--primary refresh-btn" onClick={onRefresh} disabled={scanning}>
             <IconRefresh size={15} className={scanning ? 'spin' : undefined} />
             {scanning ? '扫描中…' : '刷新'}

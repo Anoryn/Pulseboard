@@ -1,4 +1,4 @@
-import type { ProjectStatus, StructureInfo } from './api';
+import type { DashboardProject, ProjectStatus, RuleConfig, StructureInfo } from './api';
 
 export const STATUS_META: Record<
   ProjectStatus,
@@ -23,6 +23,15 @@ export const STATUS_META: Record<
 
 export function statusMeta(status: ProjectStatus) {
   return STATUS_META[status] ?? STATUS_META.stalled;
+}
+
+/** Only show checks not already covered by the visible status reason. */
+export function projectHints({ project, assessment }: DashboardProject, rules: RuleConfig) {
+  const reason = assessment.reasons[0] ?? '';
+  return {
+    missingReadme: rules.check_readme && !project.structure.has_readme && !reason.includes('README'),
+    missingTests: rules.check_tests && !project.structure.has_tests && !reason.includes('测试'),
+  };
 }
 
 /** Prefer the main language and a framework, then fill unused slots without duplicates. */

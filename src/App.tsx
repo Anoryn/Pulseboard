@@ -1,6 +1,7 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Activity, lazy, memo, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import {
+  errorMessage,
   getDashboard,
   onScanProgress,
   openTodo,
@@ -42,14 +43,24 @@ const MemoWarningBanner = memo(WarningBanner);
 
 const EMPTY_WARNINGS: string[] = [];
 
+// Load each page on first use. Hide it without losing drafts or keeping its effects running.
+function WorkspacePage({ active, children }: { active: boolean; children: ReactNode }) {
+  const [visited, setVisited] = useState(active);
+  useEffect(() => {
+    if (active) setVisited(true);
+  }, [active]);
+  if (!active && !visited) return null;
+  return (
+    <Activity mode={active ? 'visible' : 'hidden'}>
+      <Suspense fallback={<div className="spinner" />}>{children}</Suspense>
+    </Activity>
+  );
+}
+
 type ToastKind = 'success' | 'error';
 interface ToastState {
   message: string;
   kind: ToastKind;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : '操作失败，请稍后重试';
 }
 
 export default function App() {
@@ -66,6 +77,7 @@ export default function App() {
 
   const opener = useRef<HTMLElement | null>(null);
   const scanningRef = useRef(false);
+  const projectsVersionRef = useRef(0);
   const rescanRef = useRef(false);
   const savedVersionRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
@@ -82,6 +94,7 @@ export default function App() {
   const runScan = useCallback(async (full: boolean) => {
     if (scanningRef.current) return;
     scanningRef.current = true;
+    projectsVersionRef.current += 1;
     setScanning(true);
     setProgress(null);
     setError(null);
@@ -115,7 +128,7 @@ export default function App() {
       try {
         await revealInExplorer(path);
       } catch (err) {
-        showToast(`无法在资源管理器中打开：${errorMessage(err)}`, 'error');
+        showToast(errorMessage(err), 'error');
       }
     },
     [showToast],
@@ -190,15 +203,42 @@ export default function App() {
     else void runScan(false);
   }, [runScan]);
 
+  // Reapply current rules to the SQLite snapshot while preserving scan warnings
+  // and timing. A later scan or rule change takes precedence.
+  const reassessProjects = useCallback(async () => {
+    if (!hasRoots) return;
+    if (scanningRef.current) {
+      refreshAfterSave();
+      return;
+    }
+    const version = ++projectsVersionRef.current;
+    try {
+      const { projects } = await getDashboard();
+      if (projectsVersionRef.current === version) {
+        setData((prev) => prev ? { ...prev, projects } : prev);
+      }
+    } catch {
+      if (projectsVersionRef.current === version) refreshAfterSave();
+    }
+  }, [hasRoots, refreshAfterSave]);
+
   const handleSaveConfig = useCallback(
     async (config: AppConfig, notice: string, rescan = true) => {
       const saved = await updateConfig(config);
       savedVersionRef.current += 1;
+      if (saved.refresh_interval_sec !== intervalSec) setAutoRefresh(true);
       setData((prev) => (prev ? { ...prev, config: saved, rules: saved.rules } : prev));
       showToast(notice);
-      if (rescan) refreshAfterSave();
+      if (rescan) {
+        refreshAfterSave();
+      } else if ((Object.keys(saved.rules) as Array<keyof RuleConfig>).some(
+        (key) => saved.rules[key] !== config.rules[key],
+      )) {
+        // Saving the interval also reads any edits made directly in rules.json.
+        await reassessProjects();
+      }
     },
-    [refreshAfterSave, showToast],
+    [intervalSec, reassessProjects, refreshAfterSave, showToast],
   );
 
   const handleSaveRules = useCallback(
@@ -209,9 +249,9 @@ export default function App() {
         prev ? { ...prev, rules: saved, config: { ...prev.config, rules: saved } } : prev,
       );
       showToast('规则已保存');
-      if (hasRoots) refreshAfterSave();
+      await reassessProjects();
     },
-    [hasRoots, refreshAfterSave, showToast],
+    [reassessProjects, showToast],
   );
 
   const handleSaveAiConfig = useCallback(async (ai: AiConfig) => {
@@ -238,7 +278,7 @@ export default function App() {
       try {
         await openTodo(projectPath, file, line);
       } catch (err) {
-        showToast(`无法打开 TODO 位置：${errorMessage(err)}`, 'error');
+        showToast(errorMessage(err), 'error');
       }
     },
     [showToast],
@@ -302,7 +342,7 @@ export default function App() {
       <div className="boot-screen">
         <PulseMark size={44} />
         <h1>Pulseboard</h1>
-        <p>正在加载本地项目快照…</p>
+        <p>正在加载项目…</p>
         <span className="spinner" />
       </div>
     );
@@ -313,7 +353,7 @@ export default function App() {
       <div className="boot-screen">
         <PulseMark size={44} />
         <h1>无法载入仪表盘数据</h1>
-        <p className="boot-screen__error">{error ?? '未收到后端返回的数据'}</p>
+        <p className="boot-screen__error">{error ?? '暂时无法读取项目，请重新加载。'}</p>
         <button
           type="button"
           className="btn btn--primary"
@@ -341,53 +381,52 @@ export default function App() {
         <MemoSidebar
           active={activeNav}
           onNavigate={setActiveNav}
-          cacheDir={data.cache_dir}
-          onReveal={handleReveal}
           warnings={warnings}
         />
 
         <main className="main-area">
-          {warnings.length > 0 && warningKey !== dismissedWarnings ? (
+          {activeNav !== 'roots' && warnings.length > 0 && warningKey !== dismissedWarnings ? (
             <MemoWarningBanner warnings={warnings} onDismiss={handleDismissBanner} />
           ) : null}
 
           {error ? (
             <div className="inline-error inline-error--page" role="alert">
               <IconAlert size={16} />
-              <span>扫描失败：{error}</span>
+              <span>{error}</span>
               <button type="button" className="btn btn--secondary btn--sm" onClick={handleRefresh}>
                 重试
               </button>
             </div>
           ) : null}
 
-          <Suspense fallback={<div className="spinner" />}>
-            {activeNav === 'overview' ? (
-              <MemoDashboard
-                data={data}
-                scanning={scanning}
-                progress={progress}
-                autoRefresh={autoRefresh}
-                onToggleAutoRefresh={handleToggleAutoRefresh}
-                onRefresh={handleRefresh}
-                onNavigate={setActiveNav}
-                onAddRoot={addFirstRoot}
-                onOpenProject={handleOpenProject}
-                onReveal={handleReveal}
-              />
-            ) : activeNav === 'roots' ? (
-              <Settings
-                data={data}
-                warnings={warnings}
-                onSaveConfig={handleSaveConfig}
-                onReveal={handleReveal}
-              />
-            ) : activeNav === 'rules' ? (
-              <RulesSettings rules={data.rules} onSaveRules={handleSaveRules} />
-            ) : (
-              <AiSettings config={data.config.ai} onSaveAiConfig={handleSaveAiConfig} onToast={showToast} />
-            )}
-          </Suspense>
+          <WorkspacePage active={activeNav === 'overview'}>
+            <MemoDashboard
+              data={data}
+              scanning={scanning}
+              progress={progress}
+              autoRefresh={autoRefresh}
+              onToggleAutoRefresh={handleToggleAutoRefresh}
+              onRefresh={handleRefresh}
+              onNavigate={setActiveNav}
+              onAddRoot={addFirstRoot}
+              onOpenProject={handleOpenProject}
+              onReveal={handleReveal}
+            />
+          </WorkspacePage>
+          <WorkspacePage active={activeNav === 'roots'}>
+            <Settings
+              data={data}
+              warnings={warnings}
+              onSaveConfig={handleSaveConfig}
+              onReveal={handleReveal}
+            />
+          </WorkspacePage>
+          <WorkspacePage active={activeNav === 'rules'}>
+            <RulesSettings rules={data.rules} onSaveRules={handleSaveRules} />
+          </WorkspacePage>
+          <WorkspacePage active={activeNav === 'ai'}>
+            <AiSettings config={data.config.ai} onSaveAiConfig={handleSaveAiConfig} onToast={showToast} />
+          </WorkspacePage>
         </main>
       </div>
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   aiAnalyzeProject,
+  errorMessage,
   getRecentCommits,
   type AiAnalysis,
   type CommitItem,
@@ -12,6 +13,7 @@ import {
   formatNumber,
   formatRelativeTime,
   formatShortHash,
+  projectLocation,
 } from '../lib/format';
 import {
   IconAlert,
@@ -43,29 +45,11 @@ interface DetailDrawerProps {
   onToast: (message: string, kind?: 'success' | 'error') => void;
 }
 
-export function DetailDrawer({
-  item,
-  aiEnabled,
-  rules,
-  note,
-  onClose,
-  onReveal,
-  onSaveNote,
-  onOpenTodo,
+function ProjectInsight({
+  projectId,
   onNavigateAi,
   onToast,
-}: DetailDrawerProps) {
-  const projectId = item.project.id;
-  const projectPath = item.project.path;
-  const head = item.project.git.head_hash;
-  const closeButton = useRef<HTMLButtonElement>(null);
-
-  const [draft, setDraft] = useState(note);
-  const [savingNote, setSavingNote] = useState(false);
-  const [commits, setCommits] = useState<CommitItem[]>([]);
-  const [commitsStatus, setCommitsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [commitsError, setCommitsError] = useState<string | null>(null);
-  const [commitReload, setCommitReload] = useState(0);
+}: Pick<DetailDrawerProps, 'onNavigateAi' | 'onToast'> & { projectId: string }) {
   const [analysis, setAnalysis] = useState<AiAnalysis | null>(null);
   const [phase, setPhase] = useState<'idle' | 'running' | 'stopping' | 'stopped'>('idle');
   const [partial, setPartial] = useState('');
@@ -82,6 +66,143 @@ export function DetailDrawer({
       void job.cancel().catch((err) => console.warn('关闭详情时未能取消本地分析', err));
     }
   }, [projectId]);
+
+  function analysisButtonLabel() {
+    if (phase === 'stopping') return '正在停止…';
+    if (analyzing) return '停止生成';
+    return analysis || phase === 'stopped' || analysisError ? '重新生成' : 'AI 洞察';
+  }
+
+  function progressLabel() {
+    if (phase === 'stopped') return partial ? '已停止 · 以下为未完成的内容' : '已停止生成';
+    if (phase === 'stopping') return '正在停止…';
+    return partial ? '正在生成…' : '正在调用本地模型…（首次启动可能需数十秒）';
+  }
+
+  const stopAnalysis = async () => {
+    const job = active.current;
+    if (!job || stopping.current) return;
+    stopping.current = true;
+    setPhase('stopping');
+    try {
+      await job.cancel();
+    } catch {
+      if (active.current !== job) return;
+      stopping.current = false;
+      setPhase('running');
+      onToast('未能停止生成，请重试', 'error');
+    }
+  };
+
+  const handleAnalyze = async () => {
+    if (active.current) return;
+    stopping.current = false;
+    setPhase('running');
+    setAnalysis(null);
+    setAnalysisError(null);
+    setPartial('');
+    const job = aiAnalyzeProject(projectId, (delta) => {
+      if (active.current === job && !stopping.current) setPartial((prev) => prev + delta);
+    });
+    active.current = job;
+    try {
+      const result = await job.result;
+      if (active.current !== job || stopping.current) return;
+      setAnalysis(result);
+      onToast('AI 洞察已生成', 'success');
+    } catch (err) {
+      if (active.current !== job || stopping.current) return;
+      const text = errorMessage(err, '本地模型调用失败，请检查本地 AI 设置');
+      setAnalysisError(text);
+    } finally {
+      if (active.current === job) {
+        active.current = null;
+        setPhase(stopping.current ? 'stopped' : 'idle');
+      }
+    }
+  };
+
+  return (
+    <section className="drawer-section">
+      <div className="drawer-section__head">
+        <h3 className="drawer-section__title">AI 洞察</h3>
+        <button
+          type="button"
+          className="btn btn--secondary btn--sm"
+          disabled={phase === 'stopping'}
+          onClick={analyzing ? stopAnalysis : handleAnalyze}
+        >
+          {analyzing ? <IconX size={13} /> : <IconSpark size={13} />}
+          {analysisButtonLabel()}
+        </button>
+      </div>
+      {analyzing || phase === 'stopped' ? (
+        <div className="ai-insight">
+          <div className="ai-insight__meta" role="status">
+            {analyzing && <span className="spinner spinner--sm" />}
+            {progressLabel()}
+          </div>
+          {partial && <div className="ai-insight__summary">{partial}</div>}
+        </div>
+      ) : analysisError ? (
+        <div className="ai-insight ai-insight--error" role="alert">
+          <IconAlert size={14} />
+          <div className="ai-insight__body">
+            <div>{analysisError}</div>
+            <button type="button" className="ai-insight__link" onClick={onNavigateAi}>
+              前往本地 AI 设置 <IconArrowRight size={12} />
+            </button>
+          </div>
+        </div>
+      ) : analysis ? (
+        <div className="ai-insight">
+          <div className="ai-insight__meta">
+            <IconSpark size={12} />
+            <span>本地 AI 生成</span>
+            <span>·</span>
+            <span>
+              {formatExactTime(
+                analysis.created_at > 1e12
+                  ? Math.floor(analysis.created_at / 1000)
+                  : analysis.created_at,
+              )}
+            </span>
+          </div>
+          <div className="ai-insight__summary">{analysis.summary}</div>
+        </div>
+      ) : (
+        <div className="drawer-empty-inline">
+          仅调用本机模型。分析会使用已保存的备注和最多 12 条待办。
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function DetailDrawer({
+  item,
+  aiEnabled,
+  rules,
+  note,
+  onClose,
+  onReveal,
+  onSaveNote,
+  onOpenTodo,
+  onNavigateAi,
+  onToast,
+}: DetailDrawerProps) {
+  const projectId = item.project.id;
+  const projectPath = item.project.path;
+  const head = item.project.git.is_repo ? item.project.git.head_hash : null;
+  const closeButton = useRef<HTMLButtonElement>(null);
+
+  const [showPath, setShowPath] = useState(false);
+  const [draft, setDraft] = useState(note);
+  const [savingNote, setSavingNote] = useState(false);
+  const [commits, setCommits] = useState<CommitItem[]>([]);
+  const [commitsStatus, setCommitsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [commitsError, setCommitsError] = useState<string | null>(null);
+  const [commitReload, setCommitReload] = useState(0);
 
   // 切换项目或保存结果同步时刷新草稿
   useEffect(() => {
@@ -103,12 +224,19 @@ export function DetailDrawer({
     getRecentCommits(projectPath, 12)
       .then((list) => {
         if (cancelled) return;
+        // A known HEAD implies at least one commit. Git can also return an
+        // empty list on timeout or when the repository has changed since scanning.
+        if (!list.length) {
+          setCommitsError('未能读取最近提交，请重试或返回总览刷新项目。');
+          setCommitsStatus('error');
+          return;
+        }
         setCommits(list);
         setCommitsStatus('ready');
       })
       .catch((err) => {
         if (cancelled) return;
-        setCommitsError(err instanceof Error ? err.message : '读取失败，请稍后重试');
+        setCommitsError(errorMessage(err, '读取失败，请稍后重试'));
         setCommitsStatus('error');
       });
     return () => {
@@ -130,76 +258,16 @@ export function DetailDrawer({
   const { structure, git } = project;
   const noteDirty = draft !== note;
 
-  function analysisButtonLabel() {
-    if (phase === 'stopping') return '正在停止…';
-    if (analyzing) return '停止生成';
-    if (!aiEnabled) return '设置本地 AI';
-    return analysis || phase === 'stopped' || analysisError ? '重新生成' : 'AI 洞察';
-  }
-
-  function progressLabel() {
-    if (phase === 'stopped') return partial ? '已停止 · 以下为未完成的内容' : '已停止生成';
-    if (phase === 'stopping') return '正在停止…';
-    return partial ? '正在生成…' : '正在调用本地模型…（首次启动可能需数十秒）';
-  }
-
   const handleSaveNote = async () => {
-    if (savingNote) return;
+    if (savingNote || !noteDirty) return;
     setSavingNote(true);
     try {
       await onSaveNote(project.id, draft);
       onToast('备注已保存', 'success');
     } catch (err) {
-      onToast(
-        `备注保存失败：${err instanceof Error ? err.message : '请稍后重试'}`,
-        'error',
-      );
+      onToast(errorMessage(err, '备注未保存，请重试'), 'error');
     } finally {
       setSavingNote(false);
-    }
-  };
-
-  const stopAnalysis = async () => {
-    const job = active.current;
-    if (!job || stopping.current) return;
-    stopping.current = true;
-    setPhase('stopping');
-    try {
-      await job.cancel();
-    } catch {
-      if (active.current !== job) return;
-      stopping.current = false;
-      setPhase('running');
-      onToast('未能停止生成，请重试', 'error');
-    }
-  };
-
-  const handleAnalyze = async () => {
-    if (!aiEnabled || active.current) return;
-    stopping.current = false;
-    setPhase('running');
-    setAnalysis(null);
-    setAnalysisError(null);
-    setPartial('');
-    const job = aiAnalyzeProject(projectId, (delta) => {
-      if (active.current === job && !stopping.current) setPartial((prev) => prev + delta);
-    });
-    active.current = job;
-    try {
-      const result = await job.result;
-      if (active.current !== job || stopping.current) return;
-      setAnalysis(result);
-      onToast('AI 洞察已生成', 'success');
-    } catch (err) {
-      if (active.current !== job || stopping.current) return;
-      const text = err instanceof Error ? err.message : '本地模型调用失败，请检查本地 AI 设置';
-      setAnalysisError(text);
-      onToast(`AI 洞察失败：${text}`, 'error');
-    } finally {
-      if (active.current === job) {
-        active.current = null;
-        setPhase(stopping.current ? 'stopped' : 'idle');
-      }
     }
   };
 
@@ -217,9 +285,13 @@ export function DetailDrawer({
             </div>
             <div className="drawer__path-row">
               <IconFolderOpen size={14} />
-              <span className="drawer__path" title={project.path}>
-                {project.path}
+              <span className={showPath ? 'drawer__path--full' : 'drawer__path'}>
+                {showPath ? project.path : projectLocation(project.path)}
               </span>
+              <button type="button" className="drawer__path-toggle" aria-expanded={showPath}
+                onClick={() => setShowPath((current) => !current)}>
+                {showPath ? '收起路径' : '查看完整路径'}
+              </button>
             </div>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} ref={closeButton} title="关闭 (Esc)" aria-label="关闭详情">
@@ -232,11 +304,16 @@ export function DetailDrawer({
             <button type="button" className="btn btn--secondary" onClick={() => onReveal(project.path)}>
               <IconExternal size={14} /> 在资源管理器中定位
             </button>
-            <span className="drawer__score num">关注评分 {assessment.score}</span>
+            <span className="drawer-section__hint" title={formatExactTime(project.scanned_at)}>
+              更新于 {formatRelativeTime(project.scanned_at)}
+            </span>
           </div>
 
           <section className="drawer-section">
-            <h3 className="drawer-section__title">状态判定</h3>
+            <h3 className="drawer-section__title">项目动态</h3>
+            {project.error && (
+              <p className="drawer-error-text" role="alert">部分信息未能读取，请检查项目目录后刷新。</p>
+            )}
             <ul className="reason-list">
               {assessment.reasons.length > 0 ? (
                 assessment.reasons.map((reason, index) => (
@@ -254,59 +331,9 @@ export function DetailDrawer({
             </ul>
           </section>
 
-          <section className="drawer-section">
-            <div className="drawer-section__head">
-              <h3 className="drawer-section__title">AI 洞察</h3>
-              <button
-                type="button"
-                className="btn btn--secondary btn--sm"
-                disabled={phase === 'stopping'}
-                onClick={analyzing ? stopAnalysis : aiEnabled ? handleAnalyze : onNavigateAi}
-              >
-                {analyzing ? <IconX size={13} /> : <IconSpark size={13} />}
-                {analysisButtonLabel()}
-              </button>
-            </div>
-            {analyzing || phase === 'stopped' ? (
-              <div className="ai-insight">
-                <div className="ai-insight__meta" role="status">
-                  {analyzing && <span className="spinner spinner--sm" />}
-                  {progressLabel()}
-                </div>
-                {partial && <div className="ai-insight__summary">{partial}</div>}
-              </div>
-            ) : analysisError ? (
-              <div className="ai-insight ai-insight--error" role="alert">
-                <IconAlert size={14} />
-                <div className="ai-insight__body">
-                  <div>无法生成 AI 洞察：{analysisError}</div>
-                  <button type="button" className="ai-insight__link" onClick={onNavigateAi}>
-                    前往本地 AI 设置 <IconArrowRight size={12} />
-                  </button>
-                </div>
-              </div>
-            ) : analysis ? (
-              <div className="ai-insight">
-                <div className="ai-insight__meta">
-                  <IconSpark size={12} />
-                  <span title={analysis.model}>{analysis.model}</span>
-                  <span>·</span>
-                  <span>
-                    {formatExactTime(
-                      analysis.created_at > 1e12
-                        ? Math.floor(analysis.created_at / 1000)
-                        : analysis.created_at,
-                    )}
-                  </span>
-                </div>
-                <div className="ai-insight__summary">{analysis.summary}</div>
-              </div>
-            ) : (
-              <div className="drawer-empty-inline">
-                {aiEnabled ? '仅调用本机模型。分析会使用已保存的备注和最多 12 条待办。' : '按需推理已关闭。启用后可生成项目摘要和下一步建议。'}
-              </div>
-            )}
-          </section>
+          {aiEnabled && (
+            <ProjectInsight projectId={projectId} onNavigateAi={onNavigateAi} onToast={onToast} />
+          )}
 
           <div className="drawer-stats">
             <div className="drawer-stat">
@@ -373,35 +400,38 @@ export function DetailDrawer({
                   )}
                 </div>
               </div>
-              <div className="drawer-kv__row">
-                <span>文档 / 测试</span>
-                <div className="tag-row">
-                  <span className={`check-chip ${structure.has_readme ? 'check-chip--ok' : 'check-chip--missing'}`}>
-                    <IconFile size={12} /> README{' '}
-                    {structure.has_readme ? '已检测到' : rules.check_readme ? '缺失' : '未启用检查'}
-                  </span>
-                  <span className={`check-chip ${structure.has_tests ? 'check-chip--ok' : 'check-chip--missing'}`}>
-                    <IconFlask size={12} /> 测试 {structure.has_tests ? '已检测到' : rules.check_tests ? '未检测到' : '未启用检查'}
-                  </span>
+              {(rules.check_readme || rules.check_tests) && (
+                <div className="drawer-kv__row">
+                  <span>{rules.check_readme && rules.check_tests ? '文档 / 测试' : rules.check_readme ? '文档' : '测试'}</span>
+                  <div className="tag-row">
+                    {rules.check_readme && (
+                      <span className={`check-chip ${structure.has_readme ? 'check-chip--ok' : 'check-chip--missing'}`}>
+                        <IconFile size={12} /> README {structure.has_readme ? '已检测到' : '缺失'}
+                      </span>
+                    )}
+                    {rules.check_tests && (
+                      <span className={`check-chip ${structure.has_tests ? 'check-chip--ok' : 'check-chip--missing'}`}>
+                        <IconFlask size={12} /> 测试 {structure.has_tests ? '已检测到' : '未检测到'}
+                      </span>
+                    )}
+                  </div>
                 </div>
-              </div>
-            </div>
-          </section>
-
-          <section className="drawer-section">
-            <h3 className="drawer-section__title">依赖清单</h3>
-            <div className="tag-row tag-row--scroll">
-              {structure.dependencies.length > 0 ? (
-                structure.dependencies.map((dep) => (
-                  <span className="tag tag--dependency" key={dep}>
-                    {dep}
-                  </span>
-                ))
-              ) : (
-                <span className="text-muted">未从常见清单文件中解析到依赖</span>
               )}
             </div>
           </section>
+
+          {structure.dependencies.length > 0 && (
+            <section className="drawer-section">
+              <h3 className="drawer-section__title">依赖清单</h3>
+              <div className="tag-row tag-row--scroll">
+                {structure.dependencies.map((dep) => (
+                  <span className="tag tag--dependency" key={dep}>
+                    {dep}
+                  </span>
+                ))}
+              </div>
+            </section>
+          )}
 
           <section className="drawer-section">
             <h3 className="drawer-section__title">Git 摘要</h3>
@@ -437,34 +467,10 @@ export function DetailDrawer({
                     ) : null}
                   </span>
                 </div>
-                <div className="drawer-kv__row">
-                  <span>HEAD</span>
-                  <span className="mono">{formatShortHash(git.head_hash)}</span>
-                </div>
               </div>
             ) : (
               <div className="drawer-empty-inline">未检测到 Git 仓库</div>
             )}
-          </section>
-
-          <section className="drawer-section">
-            <h3 className="drawer-section__title">采集信息</h3>
-            <div className="drawer-kv">
-              <div className="drawer-kv__row">
-                <span>最近扫描</span>
-                <span className="drawer-kv__value">{formatExactTime(project.scanned_at)}</span>
-              </div>
-              <div className="drawer-kv__row">
-                <span>静态数据</span>
-                <span className="drawer-kv__value">{project.cached ? '复用缓存（增量）' : '本次重新解析'}</span>
-              </div>
-              {project.error ? (
-                <div className="drawer-kv__row">
-                  <span>采集异常</span>
-                  <span className="drawer-kv__value drawer-error-text">{project.error}</span>
-                </div>
-              ) : null}
-            </div>
           </section>
 
           <section className="drawer-section">
@@ -480,7 +486,7 @@ export function DetailDrawer({
               rows={4}
               value={draft}
               disabled={savingNote}
-              placeholder="记录项目进度、下一步计划或注意事项…（Ctrl+Enter 保存）"
+              placeholder="记录项目进度、下一步计划或注意事项…"
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={(event) => {
                 if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.nativeEvent.isComposing) {
@@ -494,7 +500,7 @@ export function DetailDrawer({
               <button
                 type="button"
                 className="btn btn--primary btn--sm"
-                disabled={savingNote}
+                disabled={savingNote || !noteDirty}
                 onClick={() => void handleSaveNote()}
               >
                 {savingNote ? <span className="spinner spinner--sm" /> : <IconCheck size={13} />}
@@ -505,52 +511,54 @@ export function DetailDrawer({
 
           <ProjectTodos key={project.fingerprint} project={project} onOpenTodo={onOpenTodo} />
 
-          <section className="drawer-section">
-            <div className="drawer-section__head">
-              <h3 className="drawer-section__title">最近提交</h3>
-              {commitsStatus === 'ready' && commits.length > 0 ? (
-                <span className="drawer-section__hint num">最近 {commits.length} 条</span>
-              ) : null}
-            </div>
-            {commitsStatus === 'loading' ? (
-              <div className="drawer-empty-inline drawer-empty-inline--loading">
-                <span className="spinner spinner--sm" /> 正在读取提交记录…
+          {git.is_repo && (
+            <section className="drawer-section">
+              <div className="drawer-section__head">
+                <h3 className="drawer-section__title">最近提交</h3>
+                {commitsStatus === 'ready' && commits.length > 0 ? (
+                  <span className="drawer-section__hint num">最近 {commits.length} 条</span>
+                ) : null}
               </div>
-            ) : commitsStatus === 'error' ? (
-              <div className="drawer-commit-error" role="alert">
-                <IconAlert size={14} />
-                <span>读取提交记录失败：{commitsError}</span>
-                <button
-                  type="button"
-                  className="btn btn--secondary btn--sm"
-                  onClick={() => setCommitReload((value) => value + 1)}
-                >
-                  重试
-                </button>
-              </div>
-            ) : commits.length === 0 ? (
-              <div className="drawer-empty-inline">
-                {git.is_repo ? '暂无提交记录（空仓库）' : '未检测到 Git 仓库，暂无提交记录'}
-              </div>
-            ) : (
-              <ul className="drawer-commit-list">
-                {commits.map((commit, index) => (
-                  <li className="drawer-commit" key={commit.full_hash || `${commit.hash}-${index}`}>
-                    <div className="drawer-commit__top">
-                      <span className="drawer-commit__hash mono" title={commit.full_hash || commit.hash}>
-                        {formatShortHash(commit.hash || commit.full_hash)}
-                      </span>
-                      <span className="drawer-commit__time" title={formatExactTime(commit.time)}>
-                        <IconClock size={11} /> {formatRelativeTime(commit.time)}
-                      </span>
-                    </div>
-                    <div className="drawer-commit__message">{commit.message}</div>
-                    <div className="drawer-commit__author">{commit.author}</div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
+              {commitsStatus === 'loading' ? (
+                <div className="drawer-empty-inline drawer-empty-inline--loading">
+                  <span className="spinner spinner--sm" /> 正在读取提交记录…
+                </div>
+              ) : commitsStatus === 'error' ? (
+                <div className="drawer-commit-error" role="alert">
+                  <IconAlert size={14} />
+                  <span>{commitsError}</span>
+                  <button
+                    type="button"
+                    className="btn btn--secondary btn--sm"
+                    onClick={() => setCommitReload((value) => value + 1)}
+                  >
+                    重试
+                  </button>
+                </div>
+              ) : commits.length === 0 ? (
+                <div className="drawer-empty-inline">
+                  暂无提交记录（空仓库）
+                </div>
+              ) : (
+                <ul className="drawer-commit-list">
+                  {commits.map((commit, index) => (
+                    <li className="drawer-commit" key={commit.full_hash || `${commit.hash}-${index}`}>
+                      <div className="drawer-commit__top">
+                        <span className="drawer-commit__hash mono" title={commit.full_hash || commit.hash}>
+                          {formatShortHash(commit.hash || commit.full_hash)}
+                        </span>
+                        <span className="drawer-commit__time" title={formatExactTime(commit.time)}>
+                          <IconClock size={11} /> {formatRelativeTime(commit.time)}
+                        </span>
+                      </div>
+                      <div className="drawer-commit__message">{commit.message}</div>
+                      <div className="drawer-commit__author">{commit.author}</div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
         </div>
       </aside>
     </div>

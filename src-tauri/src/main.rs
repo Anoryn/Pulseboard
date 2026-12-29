@@ -139,6 +139,10 @@ fn build_dashboard(
     // The drawer shows up to 30 lines. Keep all entries in SQLite and CLI results,
     // and send only the preview plus the full count over the webview bridge.
     for item in &mut projects {
+        let name = item.project.display_name();
+        if name != item.project.name {
+            item.project.name = name.to_owned();
+        }
         item.project.todos.truncate(30);
     }
     Ok(DashboardData {
@@ -416,10 +420,20 @@ async fn stop_ai_model() -> Result<AiStatus, String> {
 
 #[tauri::command]
 fn update_ai_config(ai: AiConfig) -> Result<AiConfig, String> {
-    validate_config(&ai)?;
+    let mut config = load_config();
+    let ai = if ai.enabled {
+        validate_config(&ai)?;
+        ai
+    } else {
+        // Disabling must also work with outdated settings. Keep the saved
+        // parameters and validate them when inference is enabled again.
+        AiConfig {
+            enabled: false,
+            ..config.ai.clone()
+        }
+    };
     // Notes are authoritative in SQLite; never let a stale frontend config wipe them.
     let db = Database::open_default().map_err(|e| e.to_string())?;
-    let mut config = load_config();
     let restart_required = config.ai != ai;
     config.notes = db.load_notes().map_err(|e| e.to_string())?;
     config.ai = ai.clone();

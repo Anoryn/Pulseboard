@@ -6,7 +6,7 @@ export function ScanProgress({ progress }: { progress: Progress | null }) {
   const current = progress?.current ?? 0;
   const ratio = total ? Math.max(0, Math.min(1, current / total)) : 0;
   return (
-    <div className="scan-meta scan-progress" role="status" title={progress?.message}>
+    <div className="scan-meta scan-progress" role="status">
       <span className="scan-progress__track">
         {total ? (
           <span className="scan-progress__bar" style={{ transform: `scaleX(${ratio})` }} />

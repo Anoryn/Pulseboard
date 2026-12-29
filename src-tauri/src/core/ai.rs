@@ -3,6 +3,7 @@
 
 use super::model::{AiAnalysis, AiConfig, AiModelInfo, AiStatus, ProjectAssessment, ProjectInfo};
 use super::paths::{ensure_cache_dir, load_config};
+use super::rules::{assess, load_rules};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -15,8 +16,6 @@ use std::time::{Duration, Instant};
 
 #[cfg(not(feature = "gui"))]
 use super::paths::scan_cache_path;
-#[cfg(not(feature = "gui"))]
-use super::rules::{assess, load_rules};
 #[cfg(not(feature = "gui"))]
 use std::collections::HashMap;
 
@@ -782,13 +781,14 @@ fn load_project_bundle(
     use super::db::Database;
 
     let db = Database::open_default().map_err(|e| format!("无法打开本地数据库: {}", e))?;
-    load_from_db(&db, project_id)
+    load_from_db(&db, project_id, &load_rules())
 }
 
 #[cfg(feature = "gui")]
 fn load_from_db(
     db: &super::db::Database,
     project_id: &str,
+    rules: &super::model::RuleConfig,
 ) -> Result<(ProjectInfo, ProjectAssessment, Option<String>), String> {
     let entry = db
         .load_project(project_id)
@@ -797,7 +797,9 @@ fn load_from_db(
     let note = db
         .load_note(project_id)
         .map_err(|e| format!("无法读取项目备注: {}", e))?;
-    Ok((entry.project, entry.assessment, note))
+    // Rule edits can change the displayed status without a new filesystem scan.
+    let assessment = assess(&entry.project, rules, chrono::Utc::now().timestamp());
+    Ok((entry.project, assessment, note))
 }
 
 #[cfg(not(feature = "gui"))]
@@ -829,11 +831,11 @@ fn build_prompt(
     prompt.push_str(
         "你是 Pulseboard 的本地项目分析助手。请仅依据下面的信息，用简洁中文写 2~4 句项目现状总结，并给出一条可执行的下一步建议；不要编造事实，不要使用 Markdown 标题。\n",
     );
-    prompt.push_str(&format!("项目名称：{}\n", clip(&project.name, 120)));
     prompt.push_str(&format!(
-        "当前状态：{}（评分 {}）\n",
-        assessment.status_label, assessment.score
+        "项目名称：{}\n",
+        clip(project.display_name(), 120)
     ));
+    prompt.push_str(&format!("当前状态：{}\n", assessment.status_label));
     if !assessment.reasons.is_empty() {
         let reasons: Vec<String> = assessment
             .reasons
@@ -1458,6 +1460,12 @@ mod tests {
             score: 35,
             reasons: vec!["近期活跃".into()],
         };
+        let mut share_root = project.clone();
+        share_root.path = "//server/private-share/".into();
+        share_root.name = share_root.path.clone();
+        let prompt = build_prompt(&share_root, &assessment, None);
+        assert!(prompt.contains("项目名称：根目录项目"));
+        assert!(!prompt.contains("private-share"));
         let db = Database::open(&dir.path.join("mock.sqlite")).unwrap();
         db.save_snapshot(&[project], &[(project_id.clone(), assessment)])
             .unwrap();
@@ -1465,7 +1473,7 @@ mod tests {
         let analysis = analyze_with(
             &config,
             &project_id,
-            |id| load_from_db(&db, id),
+            |id| load_from_db(&db, id, &Default::default()),
             &AnalysisControl::default(),
             None,
         )
@@ -1479,7 +1487,11 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         assert!(prompt.contains("Pulseboard 测试项目"));
-        assert!(prompt.contains("活跃中"));
+        // The stored assessment says active, but the three uncommitted files
+        // must trigger attention under the current rules.
+        assert!(prompt.contains("当前状态：该关注"));
+        assert!(!prompt.contains("近期活跃"));
+        assert!(!prompt.contains("评分"));
         assert!(prompt.contains("补齐单元测试"));
         assert!(prompt.contains("Tauri"));
         assert!(prompt.contains("下周发布测试版"));

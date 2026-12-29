@@ -65,8 +65,8 @@ struct RulesHelp {
 
 fn rules_help() -> RulesHelp {
     RulesHelp {
-        stale_days: "无未决项且超过该天数无活动 -> 已搁置",
-        attention_stale_days: "有未决事项且超过该天数未动 -> 该关注",
+        stale_days: "无未决项且无活动天数达到该值 -> 已搁置",
+        attention_stale_days: "仍有待办或 Git 储藏且无活动天数达到该值 -> 该关注",
         todo_threshold: "TODO/FIXME/HACK 数量达到该值 -> 该关注",
         check_readme: "是否将缺少 README 视为需要关注",
         check_tests: "是否将缺少测试视为需要关注",
@@ -190,7 +190,7 @@ fn build_reasons(
 
     if project.todo_count >= rules.todo_threshold {
         reasons.push(format!(
-            "{} 条 TODO 等标记，达到阈值 {}",
+            "有 {} 条待办，已达到提醒数量（{} 条）",
             project.todo_count, rules.todo_threshold
         ));
     }
@@ -220,10 +220,7 @@ fn build_reasons(
     }
 
     if project.todo_count > 0 && project.todo_count < rules.todo_threshold {
-        reasons.push(format!(
-            "{} 条 TODO 等标记，低于阈值 {}",
-            project.todo_count, rules.todo_threshold
-        ));
+        reasons.push(format!("有 {} 条待办", project.todo_count));
     }
     if git.stash_count > 0 {
         reasons.push(format!("有 {} 个 stash 未清理", git.stash_count));
@@ -389,10 +386,7 @@ mod tests {
         p.todo_count = rules.todo_threshold;
         let a = assess(&p, &rules, NOW);
         assert_eq!(a.status, ProjectStatus::Attention);
-        assert!(a
-            .reasons
-            .iter()
-            .any(|r| r.contains("TODO") && r.contains("10")));
+        assert_eq!(a.reasons[0], "有 10 条待办，已达到提醒数量（10 条）");
 
         p.todo_count = rules.todo_threshold - 1;
         p.last_modified = Some(NOW);
@@ -478,7 +472,7 @@ mod tests {
         assert!(json.get("_说明").is_some(), "missing _说明: {}", text);
         assert_eq!(
             json["_说明"]["stale_days"],
-            "无未决项且超过该天数无活动 -> 已搁置"
+            "无未决项且无活动天数达到该值 -> 已搁置"
         );
         assert_eq!(json["stale_days"], 45);
         assert!(

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { getProjectTodos, type ProjectInfo, type TodoItem } from '../lib/api';
+import { errorMessage, getProjectTodos, MAX_PROJECT_TODOS, type ProjectInfo, type TodoItem } from '../lib/api';
 import { IconExternal } from '../lib/icons';
 
 const PAGE_SIZE = 30;
@@ -29,7 +29,7 @@ export function ProjectTodos({ project, onOpenTodo }: ProjectTodosProps) {
         if (current) setAll(todos);
       })
       .catch((err) => {
-        if (current) setError(err instanceof Error ? err.message : '读取待办失败');
+        if (current) setError(errorMessage(err, '读取待办失败'));
       });
     return () => {
       current = false;
@@ -51,7 +51,7 @@ export function ProjectTodos({ project, onOpenTodo }: ProjectTodosProps) {
         <h3 className="drawer-section__title">待办标记</h3>
         <span className="drawer-section__hint num" role="status">
           {kind || search ? `匹配 ${matches.length} / ${incomplete ? preview.length : total} 条` : `${total} 处标记`}
-          {total === 300 && ' · 已达采集上限'}
+          {total === MAX_PROJECT_TODOS && ` · 每个项目最多显示 ${MAX_PROJECT_TODOS} 条`}
         </span>
       </div>
       {total > 0 && (
@@ -62,6 +62,13 @@ export function ProjectTodos({ project, onOpenTodo }: ProjectTodosProps) {
             aria-label="搜索待办内容或文件路径"
             placeholder="搜索内容或文件路径…"
             value={query}
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape' || event.nativeEvent.isComposing || !query) return;
+              event.preventDefault();
+              event.stopPropagation();
+              setQuery('');
+              setLimit(PAGE_SIZE);
+            }}
             onChange={(event) => {
               setQuery(event.target.value);
               setLimit(PAGE_SIZE);

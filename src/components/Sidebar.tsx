@@ -1,12 +1,10 @@
-import { IconCpu, IconFolder, IconFolderOpen, IconGrid, IconSliders, IconWarning, PulseMark } from '../lib/icons';
+import { IconCpu, IconFolder, IconGrid, IconSliders, IconWarning, PulseMark } from '../lib/icons';
 
 export type NavKey = 'overview' | 'roots' | 'rules' | 'ai';
 
 interface SidebarProps {
   active: NavKey;
   onNavigate: (key: NavKey) => void;
-  cacheDir: string;
-  onReveal: (path: string) => void;
   warnings: string[];
 }
 
@@ -17,7 +15,7 @@ const NAV_ITEMS: Array<{ key: NavKey; label: string; icon: typeof IconGrid }> = 
   { key: 'ai', label: '本地 AI', icon: IconCpu },
 ];
 
-export function Sidebar({ active, onNavigate, cacheDir, onReveal, warnings }: SidebarProps) {
+export function Sidebar({ active, onNavigate, warnings }: SidebarProps) {
   return (
     <aside className="sidebar">
       <div className="sidebar__brand">
@@ -44,23 +42,18 @@ export function Sidebar({ active, onNavigate, cacheDir, onReveal, warnings }: Si
       </nav>
 
       <div className="sidebar__footer">
-        {warnings.length > 0 ? (
+        {warnings.length > 0 && active !== 'roots' ? (
           <button
             type="button"
             className="sidebar__warning"
             onClick={() => onNavigate('roots')}
-            title={warnings.join('\n')}
+            title="在设置中查看提醒"
           >
             <IconWarning size={15} />
             <span>查看扫描与存储提醒</span>
           </button>
         ) : null}
         <div className="sidebar__version"><span /> 本地只读扫描</div>
-        <button className="sidebar__cache" type="button" title={cacheDir} onClick={() => onReveal(cacheDir)}>
-          <IconFolderOpen size={16} />
-          <span className="sidebar__cache-label">数据目录</span>
-          <span className="sidebar__cache-path">{cacheDir}</span>
-        </button>
       </div>
     </aside>
   );

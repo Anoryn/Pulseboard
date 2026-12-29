@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import type { RuleConfig } from '../lib/api';
+import { useState } from 'react';
+import { errorMessage, MAX_PROJECT_TODOS, type RuleConfig } from '../lib/api';
 import { IconAlert, IconCheck, IconSliders } from '../lib/icons';
 
 interface RulesSettingsProps {
@@ -25,47 +25,52 @@ function toDraft(rules: RuleConfig): RulesDraft {
   };
 }
 
+function inRange(value: number, max: number) {
+  return Number.isInteger(value) && value >= 1 && value <= max;
+}
+
 export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
-  const [draft, setDraft] = useState<RulesDraft>(() => toDraft(rules));
-  const rulesSignature = JSON.stringify(rules);
+  // Keep edits across navigation while accepting refreshed values for untouched fields.
+  const [changes, setChanges] = useState<Partial<RulesDraft>>({});
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const initial = toDraft(rules);
+  const draft = { ...initial, ...changes };
+  const next: RuleConfig = {
+    ...draft,
+    stale_days: Number(draft.stale_days),
+    attention_stale_days: Number(draft.attention_stale_days),
+    todo_threshold: Number(draft.todo_threshold),
+  };
+  const dirty = (Object.keys(next) as Array<keyof RuleConfig>).some((key) => next[key] !== rules[key]);
+  const staleError = !inRange(next.stale_days, 3650);
+  const attentionError = !inRange(next.attention_stale_days, 3650)
+    ? '请输入 1 到 3650 之间的整数。'
+    : !staleError && next.attention_stale_days > next.stale_days
+      ? '关注提醒天数不能超过搁置天数。' : null;
+  const legacyThreshold = next.todo_threshold === rules.todo_threshold && rules.todo_threshold > MAX_PROJECT_TODOS;
+  const todoError = !legacyThreshold && !inRange(next.todo_threshold, MAX_PROJECT_TODOS);
+  const canSave = dirty && !saving && !staleError && !attentionError && !todoError;
 
-  useEffect(() => {
-    setDraft(toDraft(rules));
-    // 仅后端规则值实际变化时同步，避免后台扫描覆盖未保存输入
-  }, [rulesSignature]);
-
-  const setNumber = (key: 'stale_days' | 'attention_stale_days' | 'todo_threshold', value: string) => {
-    setDraft((prev) => ({ ...prev, [key]: value }));
+  const update = <K extends keyof RulesDraft>(key: K, value: RulesDraft[K]) => {
+    setError(null);
+    setChanges((prev) => {
+      const edits = { ...prev };
+      if (value === initial[key]) delete edits[key];
+      else edits[key] = value;
+      return edits;
+    });
   };
 
   const save = async () => {
-    const raw = [draft.stale_days, draft.attention_stale_days, draft.todo_threshold];
-    const values = raw.map((item) => Number(item.trim()));
-    if (
-      raw.some((item) => item.trim() === '') ||
-      values.some((value) => !Number.isInteger(value) || value < 1 || value > 3650)
-    ) {
-      setError('天数与 TODO 阈值需为 1 ~ 3650 之间的整数');
-      return;
-    }
-    if (values[1] > values[0]) {
-      setError('议题升级天数不能超过停滞天数');
-      return;
-    }
+    if (!canSave) return;
     setSaving(true);
     setError(null);
     try {
-      await onSaveRules({
-        stale_days: values[0],
-        attention_stale_days: values[1],
-        todo_threshold: values[2],
-        check_readme: draft.check_readme,
-        check_tests: draft.check_tests,
-      });
+      await onSaveRules(next);
+      setChanges({});
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存规则失败');
+      setError(errorMessage(err, '保存规则失败'));
     } finally {
       setSaving(false);
     }
@@ -76,34 +81,29 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
       <header className="page-header">
         <div className="page-header__text">
           <h1 className="page-title">规则设置</h1>
-          <p className="page-subtitle">调整项目状态判定阈值，保存后即可重新评估所有项目</p>
+          <p className="page-subtitle">按项目活动和待办数量调整状态提醒。</p>
         </div>
       </header>
 
-      {error ? (
-        <div className="inline-error" role="alert">
-          <IconAlert size={15} /> <span>{error}</span>
-        </div>
-      ) : null}
-
-      <section className="settings-card settings-card--narrow">
+      <section className="settings-card">
         <div className="settings-card__head">
           <div>
-            <h2 className="settings-card__title">判定阈值</h2>
-            <p className="settings-card__desc">
-              规则仅影响评估与排序，不会修改项目目录中的任何文件。
-            </p>
+            <h2 className="settings-card__title">提醒条件</h2>
+            <p className="settings-card__desc">保存后自动更新项目状态和排序。</p>
           </div>
           <span className="settings-card__icon">
             <IconSliders size={17} />
           </span>
         </div>
 
-        <div className="rule-fields">
+        <fieldset className="settings-fields" disabled={saving} aria-label="提醒条件">
           <div className="rule-field">
             <div className="rule-field__info">
-              <label htmlFor="rule-stale-days">停滞天数（已搁置）</label>
-              <p>无提交、无文件改动达到该天数，且没有待处理事项时判定为「已搁置」。</p>
+              <label htmlFor="rule-stale-days">搁置天数</label>
+              <p>无活动达到该天数，且没有待处理事项时标为「已搁置」。</p>
+              {staleError && (
+                <div id="stale-error" className="inline-error" role="alert">请输入 1 到 3650 之间的整数。</div>
+              )}
             </div>
             <div className="number-input-wrap">
               <input
@@ -113,7 +113,9 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
                 min={1}
                 max={3650}
                 value={draft.stale_days}
-                onChange={(event) => setNumber('stale_days', event.target.value)}
+                aria-invalid={staleError}
+                aria-describedby={staleError ? 'stale-error' : undefined}
+                onChange={(event) => update('stale_days', event.target.value)}
               />
               <span className="number-input-wrap__unit">天</span>
             </div>
@@ -121,8 +123,11 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
 
           <div className="rule-field">
             <div className="rule-field__info">
-              <label htmlFor="rule-attention-stale-days">议题升级天数（该关注）</label>
-              <p>停滞达到该天数，且仍有待办标记或 Git 暂存记录（stash）时，标为「该关注」。</p>
+              <label htmlFor="rule-attention-stale-days">关注提醒天数</label>
+              <p>无活动达到该天数，仍有待办或 Git 储藏时标为「该关注」。</p>
+              {attentionError && (
+                <div id="attention-error" className="inline-error" role="alert">{attentionError}</div>
+              )}
             </div>
             <div className="number-input-wrap">
               <input
@@ -132,7 +137,9 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
                 min={1}
                 max={3650}
                 value={draft.attention_stale_days}
-                onChange={(event) => setNumber('attention_stale_days', event.target.value)}
+                aria-invalid={!!attentionError}
+                aria-describedby={attentionError ? 'attention-error' : undefined}
+                onChange={(event) => update('attention_stale_days', event.target.value)}
               />
               <span className="number-input-wrap__unit">天</span>
             </div>
@@ -140,8 +147,18 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
 
           <div className="rule-field">
             <div className="rule-field__info">
-              <label htmlFor="rule-todo-threshold">TODO 数量阈值</label>
-              <p>TODO / FIXME / HACK 条数达到或超过该值时触发「该关注」。</p>
+              <label htmlFor="rule-todo-threshold">待办提醒数量</label>
+              <p id="todo-hint">待办达到该数量时标为「该关注」。每个项目最多采集 {MAX_PROJECT_TODOS} 条。</p>
+              {legacyThreshold && (
+                <div id="todo-warning" className="settings-warning" role="status">
+                  <IconAlert size={15} /> 当前数量超过采集上限，无法触发此提醒。仍可保存其他规则。
+                </div>
+              )}
+              {todoError && (
+                <div id="todo-error" className="inline-error" role="alert">
+                  请输入 1 到 {MAX_PROJECT_TODOS} 之间的整数。
+                </div>
+              )}
             </div>
             <div className="number-input-wrap">
               <input
@@ -149,9 +166,11 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
                 className="text-input num"
                 type="number"
                 min={1}
-                max={3650}
+                max={legacyThreshold ? rules.todo_threshold : MAX_PROJECT_TODOS}
                 value={draft.todo_threshold}
-                onChange={(event) => setNumber('todo_threshold', event.target.value)}
+                aria-invalid={todoError}
+                aria-describedby={todoError ? 'todo-error' : legacyThreshold ? 'todo-hint todo-warning' : 'todo-hint'}
+                onChange={(event) => update('todo_threshold', event.target.value)}
               />
               <span className="number-input-wrap__unit">条</span>
             </div>
@@ -160,7 +179,7 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
           <div className="rule-field">
             <div className="rule-field__info">
               <label htmlFor="rule-check-readme">检查 README 文档</label>
-              <p>发现项目缺少 README 时给出提示，并在满足条件时计入关注理由。</p>
+              <p>缺少 README 时标为「该关注」。</p>
             </div>
             <button
               id="rule-check-readme"
@@ -168,7 +187,7 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
               role="switch"
               aria-checked={draft.check_readme}
               className={`toggle-switch ${draft.check_readme ? 'toggle-switch--on' : ''}`}
-              onClick={() => setDraft((prev) => ({ ...prev, check_readme: !prev.check_readme }))}
+              onClick={() => update('check_readme', !draft.check_readme)}
             >
               <span className="toggle-switch__track">
                 <span className="toggle-switch__thumb" />
@@ -180,7 +199,7 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
           <div className="rule-field">
             <div className="rule-field__info">
               <label htmlFor="rule-check-tests">检查测试文件</label>
-              <p>未检测到常见测试目录或测试文件时给出提示并计入关注理由。</p>
+              <p>未检测到测试目录或文件时标为「该关注」。</p>
             </div>
             <button
               id="rule-check-tests"
@@ -188,7 +207,7 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
               role="switch"
               aria-checked={draft.check_tests}
               className={`toggle-switch ${draft.check_tests ? 'toggle-switch--on' : ''}`}
-              onClick={() => setDraft((prev) => ({ ...prev, check_tests: !prev.check_tests }))}
+              onClick={() => update('check_tests', !draft.check_tests)}
             >
               <span className="toggle-switch__track">
                 <span className="toggle-switch__thumb" />
@@ -196,15 +215,17 @@ export function RulesSettings({ rules, onSaveRules }: RulesSettingsProps) {
               <span>{draft.check_tests ? '已开启' : '已关闭'}</span>
             </button>
           </div>
-        </div>
+        </fieldset>
 
         <div className="settings-card__footer">
-          <button type="button" className="btn btn--primary" onClick={() => void save()} disabled={saving}>
+          <button type="button" className="btn btn--primary" onClick={() => void save()} disabled={!canSave}>
             <IconCheck size={15} /> {saving ? '保存中…' : '保存规则'}
           </button>
-          <span className="settings-footnote">
-            保存后自动重新评估 · 也可直接编辑 <code>cache\rules.json</code>
-          </span>
+          {error ? (
+            <div className="inline-error" role="alert">
+              <IconAlert size={15} /> <span>{error}</span>
+            </div>
+          ) : dirty && !saving && <span className="settings-footnote">有未保存的修改</span>}
         </div>
       </section>
     </div>
